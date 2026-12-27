@@ -74,8 +74,8 @@ pub fn get_socket_config(timeout: u64) -> laminar::Config {
     }
 }
 
-pub fn get_socket_duplex(port: u16) -> UdpSocket {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None).unwrap();
+pub fn get_socket_duplex(port: u16) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
     socket.set_only_v6(false).ok();
     socket
         .bind(
@@ -83,9 +83,8 @@ pub fn get_socket_duplex(port: u16) -> UdpSocket {
                 .parse::<SocketAddr>()
                 .unwrap()
                 .into(),
-        )
-        .unwrap();
-    socket.into()
+        )?;
+    Ok(socket.into())
 }
 
 pub fn get_seconds() -> f64 {

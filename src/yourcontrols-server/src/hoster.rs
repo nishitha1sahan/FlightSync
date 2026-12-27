@@ -211,7 +211,7 @@ fn set_host(name: String, state: &mut ServerState, net: &mut SenderReceiver) {
 fn handle_heartbeats(servers: &mut HashMap<String, ServerState>, net: &mut SenderReceiver) {
     for (_, state) in servers.iter_mut() {
         if state.heartbeat_instant.elapsed().as_secs_f32() < 0.5 {
-            return;
+            continue;
         }
 
         send_to_all(Payloads::Heartbeat, None, state, net);
@@ -240,7 +240,10 @@ fn cleanup(servers: &mut Servers) {
 }
 
 pub fn run_hoster(servers: Arc<Mutex<Servers>>, port: u16) {
-    let socket = Socket::from_udp_socket(get_socket_duplex(port), get_socket_config(5))
+    let socket = Socket::from_udp_socket(
+        get_socket_duplex(port).expect("Failed to bind!"),
+        get_socket_config(5),
+    )
         .expect("Failed to bind!");
 
     info!(

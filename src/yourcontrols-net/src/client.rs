@@ -350,7 +350,14 @@ impl Client {
 
                 transfer.net.poll();
 
-                while let Ok(message) = transfer.net.get_next_message() {
+                loop {
+                    let message = match transfer.net.get_next_message() {
+                        Ok(message) => message,
+                        // Nothing left in the queue
+                        Err(Error::ReadTimeout(_)) => break,
+                        Err(_) => continue,
+                    };
+
                     match message {
                         Message::Payload(addr, payload) => {
                             transfer.handle_message(addr, payload);

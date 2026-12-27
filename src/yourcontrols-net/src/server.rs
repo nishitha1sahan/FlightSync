@@ -477,7 +477,7 @@ impl Server {
 
     pub fn start(&mut self, is_ipv6: bool, port: u16, upnp: bool) -> Result<(), Error> {
         let socket =
-            Socket::from_udp_socket(get_socket_duplex(port), get_socket_config(self.timeout))?;
+            Socket::from_udp_socket(get_socket_duplex(port)?, get_socket_config(self.timeout))?;
         // Attempt to port forward
         if upnp && !is_ipv6 {
             self.last_port_forward_result = Some(self.port_forward(port));
@@ -557,7 +557,14 @@ impl Server {
 
                 transfer.net.poll();
 
-                while let Ok(message) = transfer.net.get_next_message() {
+                loop {
+                    let message = match transfer.net.get_next_message() {
+                        Ok(message) => message,
+                        // Nothing left in the queue
+                        Err(Error::ReadTimeout(_)) => break,
+                        Err(_) => continue,
+                    };
+
                     match message {
                         Message::Payload(addr, payload) => {
                             transfer.handle_message(addr, payload);

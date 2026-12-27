@@ -87,6 +87,28 @@ pub struct PayloadWrapper {
     pub size: usize, // used for decompression buffer size
 }
 
+/// Largest decompressed payload accepted from the network. The size field is set by the sender,
+/// so it is checked before any buffer is allocated.
+pub const MAX_PAYLOAD_SIZE: usize = 8 * 1024 * 1024;
+
+fn decode_payload(
+    decompressor: &mut Decompressor<'static>,
+    packet: &[u8],
+) -> Result<Payloads, Error> {
+    // Decode wrapper struct
+    let wrapper: PayloadWrapper = rmp_serde::from_slice(packet)?;
+
+    if wrapper.size > MAX_PAYLOAD_SIZE {
+        return Err(Error::NotProcessed);
+    }
+
+    // Decompress
+    let payload_bytes = decompressor.decompress(&wrapper.data, wrapper.size)?;
+
+    // Decode to struct
+    Ok(rmp_serde::from_slice(&payload_bytes)?)
+}
+
 pub enum Message {
     Payload(SocketAddr, Payloads),
     ConnectionClosed(SocketAddr),
@@ -163,14 +185,7 @@ impl SenderReceiver {
             _ => return Err(Error::NotProcessed),
         };
 
-        // Decode wrapper struct
-        let wrapper: PayloadWrapper = rmp_serde::from_slice(packet.payload())?;
-
-        // Decompress
-        let payload_bytes = self.decompressor.decompress(&wrapper.data, wrapper.size)?;
-
-        // Decode to struct
-        let payload = rmp_serde::from_slice(&payload_bytes)?;
+        let payload = decode_payload(&mut self.decompressor, packet.payload())?;
         Ok(Message::Payload(packet.addr(), payload))
     }
 
