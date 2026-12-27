@@ -113,8 +113,9 @@ impl VarReader {
             buf.extend(datum_id.to_le_bytes().iter());
 
             match data {
-                VarReaderTypes::Bool(n) => buf.extend((*n as i64).to_le_bytes().iter()),
-                VarReaderTypes::I32(n) => buf.extend((*n as i64).to_le_bytes().iter()),
+                // Sizes must match the data definition, where both of these are INT32
+                VarReaderTypes::Bool(n) => buf.extend((*n as i32).to_le_bytes().iter()),
+                VarReaderTypes::I32(n) => buf.extend(n.to_le_bytes().iter()),
                 VarReaderTypes::I64(n) => buf.extend(n.to_le_bytes().iter()),
                 VarReaderTypes::F64(n) => buf.extend(n.to_le_bytes().iter()),
             };
@@ -213,5 +214,27 @@ mod tests {
             .unwrap();
         assert_eq!(values["PLANE LATITUDE"], VarReaderTypes::F64(42.0));
         assert_eq!(values["PLANE LONGITUDE"], VarReaderTypes::F64(128.0));
+    }
+
+    #[test]
+    fn mixed_types_are_written_at_their_declared_size() {
+        let mut definitions = VarReader::new();
+        definitions.add_definition("A SWITCH", InDataTypes::Bool);
+        definitions.add_definition("A SELECTOR", InDataTypes::I32);
+        definitions.add_definition("A LEVER", InDataTypes::F64);
+
+        let mut data = HashMap::new();
+        data.insert("A SWITCH".to_string(), VarReaderTypes::Bool(true));
+        data.insert("A SELECTOR".to_string(), VarReaderTypes::I32(3));
+        data.insert("A LEVER".to_string(), VarReaderTypes::F64(0.5));
+
+        let bytes = definitions.write_to_data(&data);
+        // Three 4 byte IDs, then 4 + 4 + 8 bytes of values
+        assert_eq!(bytes.len(), 28);
+
+        let values = definitions
+            .read_from_bytes(3, bytes.as_ptr() as *const u32)
+            .unwrap();
+        assert_eq!(values, data);
     }
 }
