@@ -79,6 +79,8 @@ pub enum Payloads {
         peer: SocketAddr,
     },
     Heartbeat,
+    // Sent when leaving on purpose. New variants go at the end to keep the encoding of older ones.
+    Disconnect,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -131,6 +133,7 @@ fn get_packet_for_message(
         Payloads::InvalidVersion {..} |
         Payloads::Heartbeat {..} |
         Payloads::SetSelfObserver { .. } |
+        Payloads::Disconnect |
         Payloads::InvalidName {..} => Packet::reliable_unordered(target, payload_bytes),
         Payloads::PeerEstablished {..} |
         Payloads::RendezvousHandshake  {..} |
@@ -241,5 +244,57 @@ impl SenderReceiver {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode(payload_bytes: Vec<u8>, declared_size: usize) -> Vec<u8> {
+        let data = Compressor::new(0)
+            .unwrap()
+            .compress(&payload_bytes)
+            .unwrap();
+        rmp_serde::to_vec(&PayloadWrapper {
+            data,
+            size: declared_size,
+        })
+        .unwrap()
+    }
+
+    fn decode(packet: &[u8]) -> Result<Payloads, Error> {
+        decode_payload(&mut Decompressor::new().unwrap(), packet)
+    }
+
+    #[test]
+    fn payload_round_trip() {
+        let bytes = rmp_serde::to_vec(&Payloads::TransferControl {
+            from: "a".to_string(),
+            to: "b".to_string(),
+        })
+        .unwrap();
+        let size = bytes.len();
+
+        match decode(&encode(bytes, size)).unwrap() {
+            Payloads::TransferControl { from, to } => assert_eq!((&*from, &*to), ("a", "b")),
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn oversized_declaration_is_refused() {
+        let packet = encode(vec![0; 8], usize::MAX);
+        assert!(decode(&packet).is_err());
+        let packet = encode(vec![0; 8], MAX_PAYLOAD_SIZE + 1);
+        assert!(decode(&packet).is_err());
+    }
+
+    #[test]
+    fn malformed_input_is_an_error() {
+        assert!(decode(&[]).is_err());
+        assert!(decode(b"not a packet").is_err());
+        // Valid wrapper around an unknown payload
+        assert!(decode(&encode(vec![0xc1], 1)).is_err());
     }
 }

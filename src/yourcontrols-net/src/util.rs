@@ -75,15 +75,18 @@ pub fn get_socket_config(timeout: u64) -> laminar::Config {
 }
 
 pub fn get_socket_duplex(port: u16) -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+    let socket = match Socket::new(Domain::IPV6, Type::DGRAM, None) {
+        Ok(socket) => socket,
+        // IPv6 is unavailable on this machine, so listen on IPv4 only
+        Err(_) => return UdpSocket::bind(get_bind_address(false, Some(port))),
+    };
     socket.set_only_v6(false).ok();
-    socket
-        .bind(
-            &format!("[::]:{}", port)
-                .parse::<SocketAddr>()
-                .unwrap()
-                .into(),
-        )?;
+    socket.bind(
+        &format!("[::]:{}", port)
+            .parse::<SocketAddr>()
+            .unwrap()
+            .into(),
+    )?;
     Ok(socket.into())
 }
 

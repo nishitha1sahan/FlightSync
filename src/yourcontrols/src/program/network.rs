@@ -2,6 +2,7 @@ use std::net::IpAddr;
 use std::time::Instant;
 
 use log::{error, info};
+use simconnect::SimConnector;
 use yourcontrols_net::{Client, Event, Payloads, ReceiveMessage, TransferClient};
 
 use crate::app::App;
@@ -81,7 +82,9 @@ impl NetworkController {
         state.should_set_none_client = false;
         sync.ready_to_process_data = false;
         sync.connection_time = None;
-        sim.conn.close();
+        // Dropping the old connector closes it. close() alone would leave the handle set,
+        // and a later failed connect would then look successful.
+        sim.conn = SimConnector::new();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -161,7 +164,8 @@ impl NetworkHandler {
             | Payloads::InvalidName
             | Payloads::RequestHosting { .. }
             | Payloads::InitHandshake { .. }
-            | Payloads::Heartbeat => {}
+            | Payloads::Heartbeat
+            | Payloads::Disconnect => {}
             // Used
             Payloads::Update {
                 data,
@@ -416,12 +420,17 @@ impl NetworkHandler {
 
                 ctx.app.client_fail(&reason);
             }
-            Event::UnablePunchthrough => ctx
-                .app
-                .client_fail("Could not connect to host! Please port forward or use Cloud Host."),
-            Event::SessionIdFetchFailed => ctx
-                .app
-                .server_fail("Could not connect to Cloud Server to fetch session ID."),
+            Event::UnablePunchthrough => {
+                state.should_set_none_client = true;
+                ctx.app.client_fail(
+                    "Could not connect to host! Please port forward or use Cloud Host.",
+                );
+            }
+            Event::SessionIdFetchFailed => {
+                state.should_set_none_client = true;
+                ctx.app
+                    .server_fail("Could not connect to Cloud Server to fetch session ID.");
+            }
             Event::Metrics(metrics) => {
                 ctx.app.send_network(&metrics);
             }

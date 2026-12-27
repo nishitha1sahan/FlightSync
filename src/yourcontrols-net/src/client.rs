@@ -34,6 +34,7 @@ struct TransferStruct {
     net: SenderReceiver,
     // Hole punching
     received_address: Vec<SocketAddr>,
+    rendezvous_server: Option<SocketAddr>,
     connected_address: Option<SocketAddr>,
     retry_timer: Option<Instant>,
     session_id: String,
@@ -48,9 +49,35 @@ impl TransferStruct {
         self.should_stop.load(SeqCst)
     }
 
+    // Ignores packets from anyone other than the peers this client is talking to
+    fn accepts(&self, addr: SocketAddr, payload: &Payloads) -> bool {
+        if self.rendezvous_server == Some(addr) {
+            return true;
+        }
+
+        match self.connected_address {
+            Some(connected) => connected == addr,
+            // While connecting, a peer may answer from an unlisted port, and proves itself
+            // with the session ID
+            None => match payload {
+                Payloads::Handshake { .. } => true,
+                Payloads::ConnectionDenied { .. } => self.received_address.contains(&addr),
+                _ => false,
+            },
+        }
+    }
+
     // Should stop client
     fn handle_message(&mut self, addr: SocketAddr, payload: Payloads) {
+        if !self.accepts(addr, &payload) {
+            return;
+        }
+
         match &payload {
+            Payloads::Disconnect => {
+                self.stop("The host closed the session.".to_string());
+                return;
+            }
             // Unused by client
             Payloads::InitHandshake { .. } |
             Payloads::RendezvousHandshake  { .. } |
@@ -141,23 +168,27 @@ impl TransferStruct {
                     *addr,
                 )
                 .ok();
-            // Reset second timer
-            self.retry_timer = Some(Instant::now());
-            self.retries += 1;
-
-            // Over retry limit, stop connection
-            if self.retries == MAX_PUNCH_RETRIES {
-                self.should_stop.store(true, SeqCst);
-                self.server_tx
-                    .try_send(ReceiveMessage::Event(Event::UnablePunchthrough))
-                    .ok();
-            }
-
             info!(
                 "[NETWORK] Sent packet to port {}. Retry #{}",
                 addr.port(),
-                self.retries
+                self.retries + 1
             );
+        }
+
+        if self.received_address.is_empty() {
+            return;
+        }
+
+        // Reset second timer
+        self.retry_timer = Some(Instant::now());
+        self.retries += 1;
+
+        // Over retry limit, stop connection
+        if self.retries == MAX_PUNCH_RETRIES {
+            self.should_stop.store(true, SeqCst);
+            self.server_tx
+                .try_send(ReceiveMessage::Event(Event::UnablePunchthrough))
+                .ok();
         }
     }
 
@@ -285,6 +316,7 @@ impl Client {
             net: SenderReceiver::from_socket(socket),
             // Holepunching
             retries: 0,
+            rendezvous_server: rendezvous,
             received_address: target_address.map(|x| vec![x]).unwrap_or_default(),
             connected_address: None,
             retry_timer: None,
@@ -398,6 +430,10 @@ impl Client {
                 transfer.handle_heartbeat();
 
                 if transfer.should_stop() {
+                    if let Some(addr) = transfer.connected_address {
+                        transfer.net.send_message(Payloads::Disconnect, addr).ok();
+                        transfer.net.poll();
+                    }
                     break;
                 }
 
@@ -407,6 +443,13 @@ impl Client {
         });
 
         Ok(())
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        // Ends the network thread and releases the socket
+        self.should_stop.store(true, SeqCst);
     }
 }
 

@@ -17,6 +17,7 @@ use std::{
 
 use crate::{
     get_socket_duplex,
+    session::{is_valid_name, ControlRequest},
     messages::{Message, Payloads, SenderReceiver},
     util::{
         ClientReceiver, ClientSender, Event, ReceiveMessage, ServerReceiver, ServerSender, TransferClient,
@@ -119,7 +120,86 @@ impl TransferStruct {
         }
     }
 
-    fn handle_message(&mut self, addr: SocketAddr, payload: Payloads) {
+    fn name_for_addr(&self, addr: SocketAddr) -> Option<String> {
+        self.clients
+            .iter()
+            .find(|(_, client)| client.addr == addr)
+            .map(|(name, _)| name.clone())
+    }
+
+    fn handle_control_request(&mut self, addr: SocketAddr, sender: String, to: String) {
+        let request = ControlRequest {
+            sender: &sender,
+            sender_is_host: false,
+            sender_is_observer: self.clients.get(&sender).map_or(false, |x| x.is_observer),
+            holder: &self.in_control,
+            target: &to,
+            target_is_participant: to == self.username || self.clients.contains_key(&to),
+        };
+
+        if !request.is_allowed() {
+            info!(
+                "[NETWORK] Refused control change to {} requested by {}",
+                to, sender
+            );
+            // The sender has already applied the change locally, so correct it
+            let correction = Payloads::TransferControl {
+                from: sender,
+                to: self.in_control.clone(),
+            };
+            self.net.send_message(correction, addr).ok();
+            return;
+        }
+
+        // The previous owner comes from the server, and everyone, including the sender,
+        // is told the result so that simultaneous requests end in the same state
+        let message = Payloads::TransferControl {
+            from: std::mem::replace(&mut self.in_control, to.clone()),
+            to,
+        };
+        self.send_to_all(None, message.clone());
+        self.server_tx
+            .try_send(ReceiveMessage::Payload(message))
+            .ok();
+    }
+
+    fn handle_message(&mut self, addr: SocketAddr, mut payload: Payloads) {
+        let from_rendezvous = self.rendezvous_server == Some(addr);
+        let sender = self.name_for_addr(addr);
+
+        match &mut payload {
+            // Only participants may send these, and only under their own name
+            Payloads::Update { from, .. } => match &sender {
+                Some(name) => from.clone_from(name),
+                None => return,
+            },
+            Payloads::SetSelfObserver { name } => match &sender {
+                Some(sender) => name.clone_from(sender),
+                None => return,
+            },
+            Payloads::Ready if sender.is_none() => return,
+            Payloads::TransferControl { from: _, to } => {
+                if let Some(sender) = sender {
+                    let to = to.clone();
+                    self.handle_control_request(addr, sender, to);
+                }
+                return;
+            }
+            Payloads::Disconnect => {
+                if sender.is_some() {
+                    self.remove_client(addr);
+                }
+                return;
+            }
+            // Only the cloud server may send these
+            Payloads::HostingReceived { .. } | Payloads::AttemptConnection { .. }
+                if !from_rendezvous =>
+            {
+                return
+            }
+            _ => {}
+        }
+
         let mut should_relay = true;
 
         match &payload {
@@ -159,8 +239,12 @@ impl TransferStruct {
                 }
 
                 info!("[NETWORK] Client requests name {}", name);
-                // Name already in use by another client
-                let mut invalid_name = *name == self.username;
+                // Name unusable, or already in use by another client
+                let mut invalid_name = !is_valid_name(name) || *name == self.username;
+                // One connection, one participant
+                if self.name_for_addr(addr).map_or(false, |x| x != *name) {
+                    return;
+                }
                 // Lookup name if it exists already
                 if let Some(client) = self.clients.get(name) {
                     // Same client might've send packet twice
@@ -227,9 +311,8 @@ impl TransferStruct {
                 return;
             }
 
-            Payloads::TransferControl { from: _, to } => {
-                self.in_control.clone_from(to);
-            }
+            // Handled above
+            Payloads::TransferControl { .. } | Payloads::Disconnect => return,
 
             Payloads::Handshake { session_id, .. } => {
                 info!(
@@ -253,8 +336,9 @@ impl TransferStruct {
                             .send_message(Payloads::PeerEstablished { peer: addr }, *rendezvous)
                             .ok();
 
+                        // This peer is connected, so stop punching towards it
                         self.clients_to_holepunch
-                            .retain(|x| x.addrs.contains(&addr));
+                            .retain(|x| !x.addrs.contains(&addr));
                     }
                 } else {
                     self.net
@@ -303,9 +387,14 @@ impl TransferStruct {
     }
 
     fn handle_app_message(&mut self) {
-        while let Ok((payload, target)) = self.client_rx.try_recv() {
-            if let Payloads::TransferControl { from: _, to } = &payload {
-                self.in_control.clone_from(to);
+        while let Ok((mut payload, target)) = self.client_rx.try_recv() {
+            if let Payloads::TransferControl { from, to } = &mut payload {
+                *from = std::mem::replace(&mut self.in_control, to.clone());
+                // The host application learns of its own change here, in the same order
+                // as the changes requested by clients
+                self.server_tx
+                    .try_send(ReceiveMessage::Payload(payload.clone()))
+                    .ok();
             }
 
             if let Some(target) = target {
@@ -364,6 +453,11 @@ impl TransferStruct {
         );
 
         if let Some(name) = removed_client_name {
+            // A participant who has left cannot keep control
+            if self.in_control == name {
+                self.in_control.clone_from(&self.username);
+            }
+
             let player_left_payload = Payloads::PlayerLeft { name };
 
             self.send_to_all(None, player_left_payload.clone());
@@ -597,6 +691,8 @@ impl Server {
                 transfer.handle_metrics();
 
                 if transfer.should_stop() {
+                    transfer.send_to_all(None, Payloads::Disconnect);
+                    transfer.net.poll();
                     break;
                 }
 
@@ -606,6 +702,13 @@ impl Server {
         });
 
         Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        // Ends the network thread and releases the socket
+        self.should_stop.store(true, SeqCst);
     }
 }
 
@@ -630,21 +733,18 @@ impl TransferClient for Server {
         &self.username
     }
 
+    // The network thread orders all ownership changes and reports them back to the app
     fn transfer_control(&self, target: String) {
-        // Read for initial contact with other clients
-        if let Some(transfer) = self.transfer.as_ref() {
-            transfer.lock().unwrap().in_control.clone_from(&target);
-        }
-
-        let message = Payloads::TransferControl {
-            from: self.get_server_name().to_string(),
-            to: target,
-        };
-        self.get_transmitter()
-            .try_send((message.clone(), None))
+        let from = self.username.clone();
+        self.client_tx
+            .try_send((Payloads::TransferControl { from, to: target }, None))
             .ok();
-        self.get_server_transmitter()
-            .try_send(ReceiveMessage::Payload(message))
+    }
+
+    fn take_control(&self, from: String) {
+        let to = self.username.clone();
+        self.client_tx
+            .try_send((Payloads::TransferControl { from, to }, None))
             .ok();
     }
 

@@ -13,6 +13,8 @@ use std::{
 use yourcontrols_net::{
     get_socket_config,
     get_socket_duplex,
+    is_valid_name,
+    ControlRequest,
     Message,
     Payloads,
     SenderReceiver,
@@ -45,12 +47,109 @@ fn send_to_all(
     net.send_message_to_multiple(payload, to_send).ok();
 }
 
-fn process_payload(
+fn name_for_addr(state: &ServerState, addr: SocketAddr) -> Option<String> {
+    state
+        .clients
+        .iter()
+        .find(|(_, client)| client.addr == addr)
+        .map(|(name, _)| name.clone())
+}
+
+fn handle_control_request(
     addr: SocketAddr,
-    payload: Payloads,
+    sender: String,
+    to: String,
     state: &mut ServerState,
     net: &mut SenderReceiver,
 ) {
+    let allowed = match state.clients.get(&sender) {
+        Some(client) => ControlRequest {
+            sender: &sender,
+            sender_is_host: client.is_host,
+            sender_is_observer: client.is_observer,
+            holder: &state.in_control,
+            target: &to,
+            target_is_participant: state.clients.contains_key(&to),
+        }
+        .is_allowed(),
+        None => false,
+    };
+
+    if !allowed {
+        // The sender has already applied the change locally, so correct it
+        let correction = Payloads::TransferControl {
+            from: sender,
+            to: state.in_control.clone(),
+        };
+        net.send_message(correction, addr).ok();
+        return;
+    }
+
+    let from = std::mem::replace(&mut state.in_control, to.clone());
+    send_to_all(Payloads::TransferControl { from, to }, None, state, net);
+}
+
+// Removes a participant and hands control on if they held it
+fn remove_client(addr: SocketAddr, state: &mut ServerState, net: &mut SenderReceiver) {
+    let name = match name_for_addr(state, addr) {
+        Some(name) => name,
+        None => return,
+    };
+
+    state.clients.remove(&name);
+
+    if state.clients.is_empty() {
+        state.in_control = SERVER_NAME.to_string();
+    } else if name == state.in_control {
+        if let Some(next) = state.clients.keys().next().cloned() {
+            set_host(next, state, net);
+        }
+    }
+
+    send_to_all(Payloads::PlayerLeft { name }, None, state, net);
+}
+
+fn process_payload(
+    addr: SocketAddr,
+    mut payload: Payloads,
+    state: &mut ServerState,
+    net: &mut SenderReceiver,
+) {
+    let sender = name_for_addr(state, addr);
+    let sender_is_host = sender
+        .as_ref()
+        .and_then(|name| state.clients.get(name))
+        .map_or(false, |client| client.is_host);
+
+    match &mut payload {
+        // Only participants may send these, and only under their own name
+        Payloads::Update { from, .. } => match &sender {
+            Some(name) => from.clone_from(name),
+            None => return,
+        },
+        Payloads::SetSelfObserver { name } => match &sender {
+            Some(sender) => name.clone_from(sender),
+            None => return,
+        },
+        Payloads::Ready if sender.is_none() => return,
+        // Only the session host may send these
+        Payloads::AircraftDefinition { .. } | Payloads::SetObserver { .. } if !sender_is_host => {
+            return
+        }
+        Payloads::TransferControl { from: _, to } => {
+            if let Some(sender) = sender {
+                let to = to.clone();
+                handle_control_request(addr, sender, to, state, net);
+            }
+            return;
+        }
+        Payloads::Disconnect => {
+            remove_client(addr, state, net);
+            return;
+        }
+        _ => {}
+    }
+
     match &payload {
         // Unused
         Payloads::InvalidName { .. }
@@ -65,6 +164,9 @@ fn process_payload(
         | Payloads::PeerEstablished { .. }
         | Payloads::ConnectionDenied { .. }
         | Payloads::Heartbeat
+        // Handled above
+        | Payloads::TransferControl { .. }
+        | Payloads::Disconnect
         | Payloads::PlayerLeft { .. } => return,
         // Used
         Payloads::AircraftDefinition { bytes } => {
@@ -89,7 +191,12 @@ fn process_payload(
                 }
             }
 
-            if state.clients.contains_key(name) {
+            // One connection, one participant
+            if sender.as_ref().map_or(false, |x| x != name) {
+                return;
+            }
+
+            if !is_valid_name(name) || name == SERVER_NAME || state.clients.contains_key(name) {
                 net.send_message(Payloads::InvalidName {}, addr).ok();
                 return;
             }
@@ -142,9 +249,6 @@ fn process_payload(
             info!("{} connected to hoster.", name);
 
             return;
-        }
-        Payloads::TransferControl { from: _, to } => {
-            state.in_control.clone_from(to);
         }
         Payloads::SetObserver {
             from: _,
@@ -299,34 +403,8 @@ pub fn run_hoster(servers: Arc<Mutex<Servers>>, port: u16) {
                         let mut should_close = false;
 
                         if let Some(state) = servers.server_states.get_mut(&session) {
-                            let mut removed_name = String::new();
-                            state.clients.retain(|name, client| {
-                                if client.addr != addr {
-                                    true
-                                } else {
-                                    removed_name.clone_from(name);
-                                    false
-                                }
-                            });
-
-                            // If was in control... need to transfer it to someone else or give it back to ourselves
-                            if !state.clients.is_empty() {
-                                if removed_name == state.in_control {
-                                    let next = state.clients.iter().next().unwrap().0.clone();
-                                    set_host(next, state, &mut net);
-                                }
-                            } else {
-                                // Close server
-                                should_close = true;
-                                state.in_control = SERVER_NAME.to_string();
-                            }
-
-                            send_to_all(
-                                Payloads::PlayerLeft { name: removed_name },
-                                None,
-                                state,
-                                &mut net,
-                            );
+                            remove_client(addr, state, &mut net);
+                            should_close = state.clients.is_empty();
                         }
 
                         if should_close {
@@ -354,5 +432,98 @@ pub fn run_hoster(servers: Arc<Mutex<Servers>>, port: u16) {
         drop(servers);
 
         sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn net() -> SenderReceiver {
+        let socket = Socket::bind_with_config("127.0.0.1:0", get_socket_config(5)).unwrap();
+        SenderReceiver::from_socket(socket)
+    }
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+
+    fn session(net: &mut SenderReceiver) -> ServerState {
+        let mut state = ServerState::new();
+        for (port, name) in [(1001, "host"), (1002, "a"), (1003, "b")].iter() {
+            state
+                .clients
+                .insert(name.to_string(), Client::new(addr(*port)));
+        }
+        set_host("host".to_string(), &mut state, net);
+        state
+    }
+
+    fn transfer(to: &str) -> Payloads {
+        Payloads::TransferControl {
+            from: "anyone".to_string(),
+            to: to.to_string(),
+        }
+    }
+
+    #[test]
+    fn control_follows_the_rules() {
+        let mut net = net();
+        let mut state = session(&mut net);
+
+        process_payload(addr(9999), transfer("a"), &mut state, &mut net);
+        process_payload(addr(1003), transfer("a"), &mut state, &mut net);
+        assert_eq!(state.in_control, "host");
+
+        process_payload(addr(1002), transfer("a"), &mut state, &mut net);
+        assert_eq!(state.in_control, "a");
+    }
+
+    #[test]
+    fn departed_owner_loses_control() {
+        let mut net = net();
+        let mut state = session(&mut net);
+        process_payload(addr(1002), transfer("a"), &mut state, &mut net);
+
+        process_payload(addr(1002), Payloads::Disconnect, &mut state, &mut net);
+
+        assert!(!state.clients.contains_key("a"));
+        assert!(state.clients.contains_key(&state.in_control));
+    }
+
+    #[test]
+    fn only_the_host_sets_the_aircraft() {
+        let mut net = net();
+        let mut state = session(&mut net);
+        let definition = || Payloads::AircraftDefinition {
+            bytes: vec![1].into_boxed_slice(),
+        };
+
+        process_payload(addr(1002), definition(), &mut state, &mut net);
+        assert!(state.aircraft_definition.is_none());
+
+        process_payload(addr(1001), definition(), &mut state, &mut net);
+        assert!(state.aircraft_definition.is_some());
+    }
+
+    #[test]
+    fn every_due_session_gets_a_heartbeat() {
+        let mut net = net();
+        let mut sessions = HashMap::new();
+        for i in 0..8 {
+            let mut state = ServerState::new();
+            // Alternate between sessions that are due and not due
+            if i % 2 == 0 {
+                state.heartbeat_instant = Instant::now() - Duration::from_secs(1);
+            }
+            sessions.insert(i.to_string(), state);
+        }
+
+        handle_heartbeats(&mut sessions, &mut net);
+
+        assert!(sessions
+            .values()
+            .all(|x| x.heartbeat_instant.elapsed().as_secs_f32() < 0.5));
     }
 }
