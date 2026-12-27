@@ -29,7 +29,7 @@ The engine is the existing YourControls one, extended in place. No new engine, p
 | `shared` | anyone |
 | `master` (flight controls and other flying-pilot state) | holder of control |
 | `server` | host |
-| `init` | accepted only in the initial snapshot path |
+| `init` | never in ongoing updates; only in the initial snapshot |
 | no category (panel events, time) | anyone |
 
 Observers are dropped before the engine. Ownership itself is Claude 3's protocol and is unchanged.
