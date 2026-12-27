@@ -10,7 +10,7 @@ cargo test -p yourcontrols-net -p yourcontrols-types -p yourcontrols-server
 - `yourcontrols-server`: 4 tests passed.
 - `yourcontrols-types`: has no tests.
 - Repeated 5 times with no failure.
-- App: `cargo check --all-targets` passed and its 4 existing tests passed **with stand-in `simconnect`, `web-view` and `rodio` crates**. This checks types only.
+- App: `cargo check --all-targets` passed, and its 4 existing tests and 1 new length-check test passed **with stand-in `simconnect`, `web-view` and `rodio` crates**. This checks types only.
 
 ## Not run
 Windows build, any simulator test, two computers, real NAT or UPnP, IPv6 (unavailable in the sandbox), the cloud rendezvous flow end to end, packet loss or latency.

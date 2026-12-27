@@ -1,6 +1,6 @@
 # Claude 3 handoff
 
-**Branch:** `claude-3-networking`, from `master` at 4e32af5. Latest code commit: `fcb54c2`. Not merged.
+**Branch:** `claude-3-networking`, from `master` at 4e32af5. Latest code commit: the gauge length check after `fcb54c2`. Not merged.
 
 ## Done
 - Build fix: `on_connected` now receives `is_client` (`app_loop.rs`, `network.rs`).
@@ -9,6 +9,7 @@
 - Sender checks, server-ordered ownership, `Disconnect`, thread cleanup.
 - App releases the connection after a failed join, and replaces the SimConnect connector instead of only closing it.
 - Loopback and hoster tests.
+- Length check before writing to the gauge (`sync/gaugecommunicator.rs`, a Claude 2 file).
 
 ## Files
 New: `yourcontrols-net/src/session.rs`, `yourcontrols-net/tests/session.rs`, these docs.
@@ -32,7 +33,7 @@ Changed: `yourcontrols-net/src/{client,server,messages,util,lib}.rs`, `yourcontr
 
 ## Next steps for Claude 4
 1. Branch from `claude-3-networking`, or merge it first once approved.
-2. Validate incoming event names and values before they reach `set_unchecked`. A name over about 120 bytes overflows a 128-byte buffer in `gaugecommunicator.rs`; this needs fixing first (with Claude 2).
+2. Validate incoming event names and values before they reach `set_unchecked`. The gauge writer now refuses over-long strings, but content is still unchecked.
 3. Fix the `name[5..]` panic in `definitions.rs` `process_js_data`.
 4. A requester now gets its ownership change twice (local, then confirmed). Keep `on_control_change` safe to repeat.
 5. After a refused request the app receives a correcting `TransferControl`; keep handling it.

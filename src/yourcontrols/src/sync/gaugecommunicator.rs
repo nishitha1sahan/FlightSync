@@ -79,6 +79,22 @@ const RECEIVE_MULTIPLE: u32 = 3;
 const MAP_INTERPOLATE: u32 = 4;
 const SEND_INTERPOLATE: u32 = 5;
 
+// The SEND area is 128 bytes, and the calculator string starts at byte 8
+const MAX_SEND_STRING: usize = 120;
+
+// Names and values can come from other participants, so the length is checked before writing
+fn fits_send_area(string: &str) -> bool {
+    if string.len() <= MAX_SEND_STRING {
+        return true;
+    }
+    log::warn!(
+        "[GAUGE] Dropped a calculator string of {} bytes, the limit is {}",
+        string.len(),
+        MAX_SEND_STRING
+    );
+    false
+}
+
 impl GaugeCommunicator {
     pub fn new() -> Self {
         Self {
@@ -88,34 +104,19 @@ impl GaugeCommunicator {
     }
 
     pub fn set(&self, conn: &SimConnector, var_name: &str, var_units: Option<&str>, val: &str) {
-        let mut writer = MemWriter::new(128, 4).unwrap();
-        writer.write_u32(0);
-        writer.pad(4);
+        let string = match var_units {
+            Some(unit) => format!(r#"{} (>{}, {})"#, val.trim(), var_name.trim(), unit.trim()),
+            None => format!(r#"{} (>{})"#, val.trim(), var_name.trim()),
+        };
 
-        if let Some(unit) = var_units {
-            writer.write_string(format!(
-                r#"{} (>{}, {})"#,
-                val.trim(),
-                var_name.trim(),
-                unit.trim()
-            ));
-        } else {
-            writer.write_string(format!(r#"{} (>{})"#, val.trim(), var_name.trim()));
-        }
-
-        unsafe {
-            conn.set_client_data(
-                SEND,
-                SEND,
-                0,
-                0,
-                128,
-                writer.get_data_location() as *mut std::ffi::c_void,
-            );
-        }
+        self.send_raw(conn, &string);
     }
 
     pub fn send_raw(&self, conn: &SimConnector, string: &str) {
+        if !fits_send_area(string) {
+            return;
+        }
+
         let mut writer = MemWriter::new(128, 4).unwrap();
         writer.write_i32(0);
         writer.pad(4);
@@ -348,5 +349,18 @@ impl GaugeCommunicator {
         );
         // Write some data
         self.write_interpolate_mapping(conn);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_calculator_strings_are_refused() {
+        assert!(fits_send_area(&"a".repeat(MAX_SEND_STRING)));
+        assert!(!fits_send_area(&"a".repeat(MAX_SEND_STRING + 1)));
+        // A large number prints as hundreds of digits
+        assert!(!fits_send_area(&format!("{} (>L:X)", 1e300)));
     }
 }

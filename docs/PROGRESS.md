@@ -3,7 +3,8 @@
 ## Claude 3 (networking)
 Branch `claude-3-networking`, 2026-12-27.
 - Done: transport hardening, session lifecycle, control ownership, tests, docs. Build fix for `on_connected`.
-- Tests: 23 new tests passed on Linux. App checked only against stand-in Windows crates.
+- Added a length check before gauge writes (Claude 2 file).
+- Tests: 24 new tests passed on Linux. App checked only against stand-in Windows crates.
 - Not done: Windows build, simulator or two-PC test, reconnection, session passwords.
 - Details: `CLAUDE_3_HANDOFF.md`.
 - Note: the Claude 1 and Claude 2 documents were not in the repository, so their entries are not in this file yet.
