@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use log::warn;
 use serde::Deserialize;
 use serde_yaml::{self, Value};
 use simconnect::SimConnector;
@@ -14,8 +15,10 @@ use std::{
 use crate::{
     corrector::Corrector,
     sync::{
+        echo::EchoFilter,
         freezer::Freezer,
         gaugecommunicator::{GetResult, InterpolateData, InterpolationType},
+        incoming,
         jscommunicator::{JSCommunicator, JSPayloads},
         transfer::{AircraftVars, Events, LVarSyncer},
     },
@@ -85,19 +88,10 @@ macro_rules! execute_mapping {
     }
 }
 
-fn set_did_write_recently(map: &mut HashMap<String, Instant>, data_name: &str) {
-    if let Some(instant) = map.get_mut(data_name) {
-        *instant = Instant::now();
-    } else {
-        map.insert(data_name.to_string(), Instant::now());
-    }
-}
-
-fn check_did_write_recently(map: &mut HashMap<String, Instant>, data_name: &str) -> bool {
-    map.get(data_name)
-        .map(|x| x.elapsed().as_secs() < 1)
-        .unwrap_or(false)
-}
+// Deepest chain of definition files that include each other
+const MAX_INCLUDE_DEPTH: u8 = 16;
+// Received events waiting to be applied, one per loop
+const MAX_QUEUED_EVENTS: usize = 1000;
 
 fn get_data_type_from_string(string: &str) -> Result<InDataTypes, Error> {
     Ok(match string {
@@ -415,6 +409,8 @@ enum ActionType {
 struct Period {
     time: f64,
     last_update: Option<Instant>,
+    // Latest value that arrived too soon to be sent
+    pending: Option<VarReaderTypes>,
 }
 
 impl Period {
@@ -422,24 +418,37 @@ impl Period {
         Self {
             time,
             last_update: None,
+            pending: None,
         }
     }
 
-    fn do_update(&mut self) -> bool {
-        match self.last_update {
-            Some(time) => {
-                if time.elapsed().as_secs_f64() >= self.time {
-                    self.last_update = Some(Instant::now());
-                    true
-                } else {
-                    false
-                }
-            }
-            None => {
-                self.last_update = Some(Instant::now());
-                true
-            }
+    fn is_due(&self) -> bool {
+        self.last_update
+            .map_or(true, |x| x.elapsed().as_secs_f64() >= self.time)
+    }
+
+    // Returns the value if it may be sent now, otherwise holds on to it
+    fn offer(&mut self, value: VarReaderTypes) -> Option<VarReaderTypes> {
+        if self.is_due() {
+            self.last_update = Some(Instant::now());
+            self.pending = None;
+            Some(value)
+        } else {
+            self.pending = Some(value);
+            None
         }
+    }
+
+    fn take_due(&mut self) -> Option<VarReaderTypes> {
+        if self.pending.is_none() || !self.is_due() {
+            return None;
+        }
+        self.last_update = Some(Instant::now());
+        self.pending.take()
+    }
+
+    fn cancel(&mut self) {
+        self.pending = None;
     }
 }
 
@@ -479,7 +488,7 @@ pub struct Definitions {
     // Value to hold the current queue
     current_sync: AllNeedSync,
     // Keep track of which definitions just got written so we don't sync them again
-    last_written: HashMap<String, Instant>,
+    last_written: EchoFilter,
     // Helper struct to calculate velocity and correct plane/ground altitude
     physics_corrector: Corrector,
     // Delay events by 100ms in order for them to get synced correctly
@@ -500,6 +509,7 @@ pub struct Definitions {
     time: Instant,
     // Freezer struct to handle freezing the sim when control is lost
     freezer: Freezer,
+    include_depth: u8,
 }
 
 fn get_category_from_string(category: &str) -> Result<Category, Error> {
@@ -513,7 +523,7 @@ fn get_category_from_string(category: &str) -> Result<Category, Error> {
 }
 
 fn get_real_var_name(var_name: &str) -> String {
-    if var_name.as_bytes()[1] == b':' {
+    if var_name.as_bytes().get(1) == Some(&b':') {
         var_name[2..].to_string()
     } else {
         var_name.to_string()
@@ -530,7 +540,8 @@ impl Definitions {
             jstransfer: JSCommunicator::new(),
             avarstransfer: AircraftVars::new(1),
 
-            last_written: HashMap::new(),
+            last_written: EchoFilter::default(),
+            include_depth: 0,
 
             physics_corrector: Corrector::new(2),
 
@@ -710,6 +721,14 @@ impl Definitions {
 
     fn process_new_condition(&mut self, condition: &mut Condition) -> Result<(), Error> {
         if let Some(var_data) = &mut condition.var {
+            // A variable that was declared elsewhere keeps its category
+            let key = if var_data.var_name.starts_with("L:") {
+                var_data.var_name.clone()
+            } else {
+                get_real_var_name(&var_data.var_name)
+            };
+            let declared = self.categories.remove(&key);
+
             // Add new var to watch for
             let (var_string, _) = self.add_var_string(
                 "shared",
@@ -717,6 +736,10 @@ impl Definitions {
                 var_data.var_units.as_deref(),
                 var_data.var_type,
             )?;
+
+            if let Some(declared) = declared {
+                self.categories.insert(key, declared);
+            }
 
             var_data.var_name = var_string;
         }
@@ -1168,6 +1191,18 @@ impl Definitions {
         // self.check_other_common_fields(&value);
         let value_clone = value.clone();
 
+        // A repeated switch or stepper would fire twice, which for a toggle undoes itself
+        if matches!(
+            type_str.to_uppercase().as_str(),
+            "TOGGLESWITCH" | "NUMINCREMENT" | "NUMDIGITSET"
+        ) && self
+            .definitions_buffer
+            .get(&category)
+            .map_or(false, |x| x.contains(&value))
+        {
+            return Ok(());
+        }
+
         match type_str.to_uppercase().as_str() {
             "VAR" => self.add_var(&category, try_cast_yaml!(value))?,
             "EVENT" => self.add_event(&category, try_cast_yaml!(value))?,
@@ -1211,24 +1246,34 @@ impl Definitions {
         for (key, value) in yaml {
             if key == "include" {
                 for include_file in value {
-                    let file_name = include_file.as_str().unwrap();
+                    let file_name = include_file
+                        .as_str()
+                        .ok_or(Error::MissingField("include"))?;
 
-                    match self.load_config(file_name) {
+                    if self.include_depth >= MAX_INCLUDE_DEPTH {
+                        return Err(Error::IncludeError(
+                            "Files include each other too deeply".to_string(),
+                            file_name.to_string(),
+                        ));
+                    }
+
+                    self.include_depth += 1;
+                    let result = self.load_config(file_name);
+                    self.include_depth -= 1;
+
+                    match result {
                         Ok(_) => (),
-                        Err(e) => {
-                            if let Error::YamlError(e, _) = e {
-                                return Err(Error::IncludeError(
-                                    e.to_string(),
-                                    file_name.to_string(),
-                                ));
-                            };
+                        Err(Error::YamlError(e, _)) => {
+                            return Err(Error::IncludeError(e.to_string(), file_name.to_string()));
                         }
+                        // Some shipped profiles rely on loading despite this
+                        Err(e) => warn!("[DEFINITIONS] Skipped {}: {}", file_name, e),
                     }
                 }
             } else if key == "ignore" {
                 for ignore_value in value {
-                    self.do_not_sync
-                        .insert(ignore_value.as_str().unwrap().to_string());
+                    let name = ignore_value.as_str().ok_or(Error::MissingField("ignore"))?;
+                    self.do_not_sync.insert(name.to_string());
                     self.add_to_buffer(key.clone(), ignore_value);
                 }
             } else {
@@ -1257,13 +1302,20 @@ impl Definitions {
     }
 
     pub fn load_config_from_bytes(&mut self, bytes: Box<[u8]>) -> Result<(), Error> {
-        let yaml: IndexMap<String, Vec<Value>> = rmp_serde::from_slice(&bytes)?;
+        let mut yaml: IndexMap<String, Vec<Value>> = rmp_serde::from_slice(&bytes)?;
+
+        // The host sends definitions with includes already expanded. Never open files it names.
+        if yaml.shift_remove("include").is_some() {
+            warn!("[DEFINITIONS] Ignored include in definitions received from the host");
+        }
 
         self.parse_yaml(yaml)
     }
 
     fn process_local_var(&mut self, result: GetResult) {
-        let mut should_write = !check_did_write_recently(&mut self.last_written, &result.var_name)
+        let mut should_write = !self
+            .last_written
+            .is_echo(&result.var_name, &VarReaderTypes::F64(result.value))
             && !self.do_not_sync.contains(&result.var_name);
 
         if let Some(mappings) = self.mappings.get_mut(&result.var_name) {
@@ -1309,7 +1361,7 @@ impl Definitions {
         if let Some(message) = self.jstransfer.poll() {
             match message.payload {
                 JSPayloads::Interaction { name } => {
-                    if self.do_not_sync.contains(&name[5..])
+                    if self.do_not_sync.contains(name.get(5..).unwrap_or(""))
                         || self.event_cancel_timer.elapsed().as_millis() < 300
                     {
                         return;
@@ -1385,11 +1437,6 @@ impl Definitions {
                 if mapping.cancel_h_events {
                     self.event_cancel_timer = Instant::now();
                 }
-
-                // Check timer
-                if check_did_write_recently(&mut self.last_written, &event_name) {
-                    return;
-                }
             }
         }
 
@@ -1422,7 +1469,7 @@ impl Definitions {
             // Update all syncactions with the changed values
             for (var_name, value) in &data {
                 // Determine if this variable should be updated
-                let mut should_write = !check_did_write_recently(&mut self.last_written, var_name)
+                let mut should_write = !self.last_written.is_echo(var_name, value)
                     && !self.do_not_sync.contains(var_name);
                 // Set current var syncactions
                 if let Some(mappings) = self.mappings.get_mut(var_name) {
@@ -1443,8 +1490,10 @@ impl Definitions {
                     }
                 }
 
-                if let Some(period) = self.periods.get_mut(var_name) {
-                    should_write = should_write && period.do_update();
+                if should_write {
+                    if let Some(period) = self.periods.get_mut(var_name) {
+                        should_write = period.offer(*value).is_some();
+                    }
                 }
 
                 if should_write {
@@ -1534,7 +1583,21 @@ impl Definitions {
         self.jstransfer.write_payload(JSPayloads::RequestTime, None);
     }
 
+    // Queues held values whose update period has now passed
+    fn flush_pending(&mut self) {
+        for (var_name, period) in self.periods.iter_mut() {
+            if let Some(value) = period.take_due() {
+                if var_name.starts_with("L:") {
+                    self.current_sync.lvars.insert(var_name.clone(), value);
+                } else {
+                    self.current_sync.avars.insert(var_name.clone(), value);
+                }
+            }
+        }
+    }
+
     pub fn step(&mut self, conn: &SimConnector) -> Result<(), Error> {
+        self.flush_pending();
         self.process_js_data();
         self.process_events(conn)
     }
@@ -1601,7 +1664,11 @@ impl Definitions {
 
         // Only sync vars that are defined as so
         for (var_name, data) in data {
-            set_did_write_recently(&mut self.last_written, &var_name);
+            self.last_written.record(&var_name, &data);
+            // The other pilot's value replaces any local one still waiting to be sent
+            if let Some(period) = self.periods.get_mut(&var_name) {
+                period.cancel();
+            }
 
             // Otherwise sync them using defined events
             if let Some(mappings) = self.mappings.get_mut(&var_name) {
@@ -1682,9 +1749,11 @@ impl Definitions {
                             {}
                         );
 
-                        set_did_write_recently(&mut self.last_written, var_name);
+                        self.last_written.record(var_name, value);
                     }
                 }
+                // Watched only for another variable's condition, so there is nothing to apply
+                None if self.categories.contains_key(var_name) => {}
                 None => return Err(Error::MissingMapping(var_name.clone())),
             }
         }
@@ -1694,6 +1763,10 @@ impl Definitions {
 
     fn write_event_data(&mut self, data: EventData) -> Result<(), Error> {
         for event in data {
+            if self.event_queue.len() >= MAX_QUEUED_EVENTS {
+                warn!("[SYNC] Event queue is full, dropping received events");
+                break;
+            }
             self.event_queue.push_back(event);
         }
 
@@ -1707,6 +1780,7 @@ impl Definitions {
         time: f64,
         sync_permission: &SyncPermission,
     ) -> Result<(), Error> {
+        incoming::sanitize(&mut data);
         self.emulator.update_from_sync(&data);
         data.filter(|name| self.can_sync(name, sync_permission));
 
@@ -1786,6 +1860,7 @@ impl Definitions {
     pub fn reset_sync(&mut self) {
         self.current_sync.clear();
         self.last_written.clear();
+        self.periods.values_mut().for_each(Period::cancel);
     }
 
     pub fn get_number_avars(&self) -> usize {
@@ -1821,3 +1896,6 @@ impl Definitions {
         self.freezer.has_control()
     }
 }
+
+#[cfg(test)]
+mod tests;
