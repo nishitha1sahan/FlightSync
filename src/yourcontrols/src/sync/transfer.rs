@@ -282,3 +282,10 @@ impl AircraftVars {
         self.vars.shrink_to_fit();
     }
 }
+
+#[cfg(test)]
+impl LVarSyncer {
+    pub fn set_current_for_test(&mut self, var_name: &str, value: f64) {
+        self.current_values.insert(var_name.to_string(), value);
+    }
+}
