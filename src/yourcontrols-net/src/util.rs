@@ -55,6 +55,11 @@ pub fn get_addr_from_hostname_and_port(
     Err(Error::MismatchingIpVersion)
 }
 
+/// False when the program was built without a rendezvous server, so cloud methods cannot work
+pub fn has_rendezvous_server() -> bool {
+    !RENDEZVOUS_SERVER_HOSTNAME.trim().is_empty()
+}
+
 pub fn get_rendezvous_server(is_ipv6: bool) -> Result<SocketAddr, Error> {
     get_addr_from_hostname_and_port(
         is_ipv6,

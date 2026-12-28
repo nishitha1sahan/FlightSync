@@ -10,5 +10,6 @@ pub use server::Server;
 pub use session::{is_valid_name, ControlRequest, MAX_NAME_LENGTH};
 pub use util::{
     get_addr_from_hostname_and_port, get_rendezvous_server, get_socket_config, get_socket_duplex,
+    has_rendezvous_server,
     is_actually_ipv4, Event, ReceiveMessage, TransferClient,
 };

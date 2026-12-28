@@ -48,7 +48,7 @@ impl Program {
         cli.apply_config_overrides(&mut config);
 
         let updater = Updater::new();
-        let app_interface = App::setup(format!("YourControls v{}", updater.get_version()));
+        let app_interface = App::setup(format!("FlightSync v{}", updater.get_version()));
 
         Self {
             state: ProgramState::default(),
@@ -68,7 +68,12 @@ impl Program {
 
             if self.network.has_client() {
                 if let Some(action) = SimController::poll(&mut self.sim) {
-                    NetworkController::apply_sim_action(&mut self.network, action);
+                    NetworkController::apply_sim_action(
+                        &mut self.network,
+                        &mut self.sim,
+                        &self.app.app_interface,
+                        action,
+                    );
                 }
 
                 if self.network.has_client() {
@@ -86,7 +91,12 @@ impl Program {
                         NetworkController::poll(&mut self.network, &mut net_ctx);
                     }
 
-                    SyncController::tick(&mut self.sync, &mut self.network, &mut self.sim);
+                    SyncController::tick(
+                        &mut self.sync,
+                        &mut self.network,
+                        &mut self.sim,
+                        &self.app.app_interface,
+                    );
                 }
             }
 
@@ -110,15 +120,36 @@ impl Program {
                 &self.app.app_interface,
             );
 
-            NetworkController::cleanup_if_needed(&mut self.network, &mut self.sync, &mut self.sim);
+            NetworkController::cleanup_if_needed(
+                &mut self.network,
+                &mut self.sync,
+                &mut self.sim,
+                &self.app.app_interface,
+            );
 
             if timer.elapsed().as_millis() < 10 {
                 sleep(LOOP_SLEEP_TIME)
             };
             // Attempt Simconnect connection
-            if self.app.app_interface.exited() || self.app.installer_spawned {
+            if self.app.app_interface.exited() {
                 break;
             }
         }
+
+        self.shutdown();
+    }
+
+    // Leaves the aircraft flyable, tells the others we left and saves settings
+    fn shutdown(&mut self) {
+        if let Some(mut client) = self.network.transfer_client.take() {
+            self.sim.take_control();
+            client.stop("The application was closed.".to_string());
+            // Give the network thread a moment to send the notice
+            sleep(Duration::from_millis(300));
+        }
+
+        self.sim.reset_connection();
+        self.config.write();
+        log::logger().flush();
     }
 }

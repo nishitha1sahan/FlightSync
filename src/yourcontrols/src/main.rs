@@ -4,6 +4,7 @@
 mod app;
 mod cli;
 mod clientmanager;
+mod compat;
 mod corrector;
 mod definitions;
 mod emulator;
@@ -14,6 +15,7 @@ mod sync;
 mod syncdefs;
 mod update;
 mod util;
+mod validate;
 mod varreader;
 
 use cli::CliWrapper;
@@ -37,11 +39,14 @@ fn main() {
     if cli.log_to_console() {
         loggers.push(SimpleLogger::new(LevelFilter::Info, Config::default()));
     }
-    loggers.push(WriteLogger::new(
-        LevelFilter::Info,
-        Config::default(),
-        File::create(LOG_FILENAME).unwrap(),
-    ));
+    let level = match simconfig::Config::read() {
+        Ok(config) if config.diagnostic_logging => LevelFilter::Debug,
+        _ => LevelFilter::Info,
+    };
+    // A folder that cannot be written to must not stop the program from starting
+    if let Ok(file) = File::create(LOG_FILENAME) {
+        loggers.push(WriteLogger::new(level, Config::default(), file));
+    }
     CombinedLogger::init(loggers).ok();
 
     let mut program = Program::new(cli);

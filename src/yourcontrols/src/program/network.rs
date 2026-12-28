@@ -1,8 +1,7 @@
 use std::net::IpAddr;
 use std::time::Instant;
 
-use log::{error, info};
-use simconnect::SimConnector;
+use log::{debug, error, info};
 use yourcontrols_net::{Client, Event, Payloads, ReceiveMessage, TransferClient};
 
 use crate::app::App;
@@ -66,14 +65,39 @@ impl NetworkController {
         state.transfer_client = Some(client);
     }
 
-    pub fn apply_sim_action(state: &mut NetworkState, action: SimAction) {
-        let SimAction::StopTransfer(reason) = action;
-        if let Some(client) = state.transfer_client.as_mut() {
-            client.stop(reason);
+    pub fn apply_sim_action(
+        state: &mut NetworkState,
+        sim: &mut SimState,
+        app: &App,
+        action: SimAction,
+    ) {
+        match action {
+            SimAction::StopTransfer(reason) => {
+                if let Some(client) = state.transfer_client.as_mut() {
+                    client.stop(reason);
+                }
+                return;
+            }
+            SimAction::Opened(simulator) => sim.info.simulator = simulator,
+            SimAction::AircraftLoaded(aircraft) => {
+                if !sim.info.aircraft.is_empty() && sim.info.aircraft != aircraft {
+                    app.warning(
+                        "The aircraft changed. Disconnect, choose the matching definition and connect again.",
+                    );
+                }
+                sim.info.aircraft = aircraft;
+            }
         }
+
+        app.sim_status(&sim.info.to_json());
     }
 
-    pub fn cleanup_if_needed(state: &mut NetworkState, sync: &mut SyncState, sim: &mut SimState) {
+    pub fn cleanup_if_needed(
+        state: &mut NetworkState,
+        sync: &mut SyncState,
+        sim: &mut SimState,
+        app: &App,
+    ) {
         if !state.should_set_none_client {
             return;
         }
@@ -84,7 +108,8 @@ impl NetworkController {
         sync.connection_time = None;
         // Dropping the old connector closes it. close() alone would leave the handle set,
         // and a later failed connect would then look successful.
-        sim.conn = SimConnector::new();
+        sim.reset_connection();
+        app.sim_status(&sim.info.to_json());
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -175,7 +200,7 @@ impl NetworkHandler {
             } => {
                 // Not non high updating packets for debugging
                 if !is_unreliable {
-                    info!(
+                    debug!(
                         "[PACKET] {:?} {} {:?} {:?} {:?}",
                         data,
                         from,
@@ -204,8 +229,17 @@ impl NetworkHandler {
                 }
             }
             Payloads::TransferControl { from, to } => {
+                // Pending local changes are only discarded when ownership really moves. A client
+                // is told twice about its own request.
+                let changes = if to == client.get_server_name() {
+                    !ctx.sim.has_control()
+                } else {
+                    state.clients.get_client_in_control() != Some(&to)
+                };
+                if changes {
+                    ctx.sim.definitions.reset_sync();
+                }
                 // Someone is transferring controls to us
-                ctx.sim.definitions.reset_sync();
                 if to == client.get_server_name() {
                     info!("[CONTROL] Taking control from {}", from);
                     ctx.sim.take_control();
@@ -323,10 +357,10 @@ impl NetworkHandler {
                         ctx.sim.definitions.get_number_avars(), ctx.sim.definitions.get_number_lvars(), ctx.sim.definitions.get_number_events());
 
                         let skip_sim_connect = ctx.cli.skip_sim_connect();
-                        let def_connect_result = ctx
-                            .sim
-                            .definitions
-                            .on_connected(&ctx.sim.conn, skip_sim_connect, true);
+                        let def_connect_result =
+                            ctx.sim
+                                .definitions
+                                .on_connected(&ctx.sim.conn, skip_sim_connect, true);
                         if let Err(()) = def_connect_result {
                             client.stop(
                                 "Error starting WS server. Do you have another YourControls open?"
@@ -335,12 +369,19 @@ impl NetworkHandler {
                         }
                         // Freeze aircraft
                         ctx.sim.lose_control();
+                        ctx.app.definition_loaded("Received from host");
                     }
                     Err(e) => {
                         error!(
                             "[DEFINITIONS] Could not load server sent configuration file: {}",
                             e
                         );
+                        // Staying connected would look like a working session that syncs nothing
+                        client.stop(format!(
+                            "Could not load the host's aircraft definition: {}",
+                            e
+                        ));
+                        return;
                     }
                 }
 

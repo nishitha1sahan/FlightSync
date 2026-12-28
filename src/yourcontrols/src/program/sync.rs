@@ -1,8 +1,9 @@
 use std::time::Instant;
 
-use log::info;
+use log::debug;
 use yourcontrols_net::TransferClient;
 
+use crate::app::App;
 use crate::definitions::{ProgramAction, SyncPermission};
 
 use super::network::NetworkState;
@@ -25,7 +26,7 @@ impl SyncState {
 pub struct SyncController;
 
 impl SyncController {
-    pub fn tick(state: &mut SyncState, network: &mut NetworkState, sim: &mut SimState) {
+    pub fn tick(state: &mut SyncState, network: &mut NetworkState, sim: &mut SimState, app: &App) {
         let Some(mut client) = network.transfer_client.take() else {
             return;
         };
@@ -64,6 +65,7 @@ impl SyncController {
                 if !client.is_host() {
                     client.send_ready();
                 }
+                app.active();
             }
         }
 
@@ -118,7 +120,7 @@ impl SyncHandler {
 
         if let Some(data) = reliable {
             if log_sent {
-                info!("[PACKET] SENT {:?}", data);
+                debug!("[PACKET] SENT {:?}", data);
             }
 
             client.update(data, false);

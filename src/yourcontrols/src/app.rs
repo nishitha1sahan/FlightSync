@@ -1,13 +1,11 @@
 use crate::simconfig;
 
-use base64::Engine;
 use crossbeam_channel::{unbounded, Receiver, TryRecvError};
 use laminar::Metrics;
+use log::error;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    fs::File,
-    io::Read,
     net::IpAddr,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -56,12 +54,12 @@ pub enum AppMessage {
     },
     Disconnect,
     Startup,
-    RunUpdater,
     ForceTakeControl,
     UpdateConfig {
         new_config: simconfig::Config,
     },
     GoObserver,
+    RestoreDefaults,
     EmulatorRequestVars,
     EmulatorAddVar {
         name: String,
@@ -82,6 +80,31 @@ fn get_message_str(type_string: &str, data: &str) -> String {
     )
 }
 
+fn build_page() -> String {
+    format!(
+        r##"<!DOCTYPE html>
+<html>
+<head>
+    <meta http-equiv="X-UA-Compatible" content="IE=edge">
+    <meta charset="utf-8">
+    <style>{css}</style>
+</head>
+<body>
+    {body}
+    {emulator_body}
+    <script>{js_emulator}</script>
+    <script>{js}</script>
+</body>
+</html>
+"##,
+        css = include_str!("../web/stylesheet.css"),
+        body = include_str!("../web/index.html"),
+        emulator_body = include_str!("../web/emulator.html"),
+        js = include_str!("../web/main.js"),
+        js_emulator = include_str!("../web/emulator.js")
+    )
+}
+
 pub struct App {
     app_handle: Arc<Mutex<Option<web_view::Handle<i32>>>>,
     exited: Arc<AtomicBool>,
@@ -92,70 +115,43 @@ impl App {
     pub fn setup(title: String) -> Self {
         let (tx, rx) = unbounded();
 
-        let mut logo = vec![];
-        File::open("assets/logo.png")
-            .unwrap()
-            .read_to_end(&mut logo)
-            .ok();
-
         let handle = Arc::new(Mutex::new(None));
         let handle_clone = handle.clone();
         let exited = Arc::new(AtomicBool::new(false));
         let exited_clone = exited.clone();
 
         thread::spawn(move || {
+            let page = build_page();
+
             let webview = web_view::builder()
                 .title(&title)
-                .content(web_view::Content::Html(format!(
-                    r##"<!DOCTYPE html>
-                <html>
-                <head>
-                    <style>
-                        {bootstrapcss}
-                        {css}
-                    </style>
-                </head>
-                    <body class="themed">
-                    <img src="data:image/png;base64,{logo}" class="logo-image"/>
-                    {body}
-                    {emulator_body}
-                </body>
-                <script>
-                    {jquery}
-                    {bootstrapjs}
-                    {js1}
-                    {js_emulator}
-                    {js}
-                </script>
-                </html>
-            "##,
-                    css = include_str!("../web/stylesheet.css"),
-                    js = include_str!("../web/main.js"),
-                    js1 = include_str!("../web/list.js"),
-                    js_emulator = include_str!("../web/emulator.js"),
-                    body = include_str!("../web/index.html"),
-                    emulator_body = include_str!("../web/emulator.html"),
-                    jquery = include_str!("../web/jquery.min.js"),
-                    bootstrapjs = include_str!("../web/bootstrap.bundle.min.js"),
-                    bootstrapcss = include_str!("../web/bootstrap.min.css"),
-                    logo = base64::engine::general_purpose::STANDARD_NO_PAD.encode(logo.as_slice())
-                )))
+                .content(web_view::Content::Html(page))
                 .invoke_handler(move |_, arg| {
-                    tx.try_send(serde_json::from_str(arg).unwrap()).ok();
+                    match serde_json::from_str(arg) {
+                        Ok(message) => {
+                            tx.try_send(message).ok();
+                        }
+                        Err(e) => error!("[UI] Ignored a message from the window: {}", e),
+                    }
 
                     Ok(())
                 })
                 .user_data(0)
                 .resizable(true)
                 .size(1040, 860)
-                .build()
-                .unwrap();
+                .build();
 
-            let mut handle = handle_clone.lock().unwrap();
-            *handle = Some(webview.handle());
-            std::mem::drop(handle);
+            match webview {
+                Ok(webview) => {
+                    if let Ok(mut handle) = handle_clone.lock() {
+                        *handle = Some(webview.handle());
+                    }
+                    webview.run().ok();
+                }
+                Err(e) => error!("[UI] Could not open the window: {:?}", e),
+            }
 
-            webview.run().ok();
+            // Also ends the program when there is no window, so no process is left behind
             exited_clone.store(true, SeqCst);
         });
 
@@ -271,12 +267,29 @@ impl App {
         self.invoke("set_aircraft", Some(config));
     }
 
-    pub fn version(&self, version: &str) {
-        self.invoke("version", Some(version))
+    /// Synchronization has started in both directions
+    pub fn active(&self) {
+        self.invoke("active", None);
     }
 
-    pub fn update_failed(&self) {
-        self.invoke("update_failed", None);
+    pub fn warning(&self, msg: &str) {
+        self.invoke("warning", Some(msg));
+    }
+
+    pub fn sim_status(&self, status: &serde_json::Value) {
+        self.invoke("sim_status", Some(&status.to_string()));
+    }
+
+    pub fn definition_loaded(&self, name: &str) {
+        self.invoke("definition", Some(name));
+    }
+
+    pub fn send_about(&self, about: &serde_json::Value) {
+        self.invoke("about", Some(&about.to_string()));
+    }
+
+    pub fn send_compatibility(&self, value: &str) {
+        self.invoke("compatibility", Some(value));
     }
 
     pub fn send_config(&self, value: &str) {

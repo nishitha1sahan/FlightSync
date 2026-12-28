@@ -1,12 +1,15 @@
 use log::{error, info};
-use yourcontrols_net::{Client, Server};
+use serde_json::json;
+use yourcontrols_net::{has_rendezvous_server, Client, Server};
 
 use crate::app::{App, AppMessage, ConnectionMethod};
 use crate::cli::CliWrapper;
+use crate::compat;
 use crate::definitions::Definitions;
 use crate::paths::DefinitionPathResolver;
 use crate::simconfig::Config;
 use crate::update::Updater;
+use crate::validate;
 
 use super::emulator_runtime::{EmulatorController, EmulatorSetContext};
 use super::network::{NetworkController, NetworkState};
@@ -16,7 +19,6 @@ use super::StartServerParameters;
 
 pub struct AppState {
     pub(crate) app_interface: App,
-    pub(crate) installer_spawned: bool,
     pub(crate) definitions_to_load: String,
 }
 
@@ -24,7 +26,6 @@ impl AppState {
     pub fn new(app_interface: App) -> Self {
         Self {
             app_interface,
-            installer_spawned: false,
             definitions_to_load: String::new(),
         }
     }
@@ -62,12 +63,29 @@ impl AppHandler {
                 use_upnp, // Defaults to true in the UI
             } => {
                 let server_params = StartServerParameters {
-                    method,
+                    method: method.clone(),
                     is_ipv6,
                     use_upnp,
                 };
+                if let Err(e) = validate::username(&username) {
+                    state.app_interface.server_fail(e);
+                    return;
+                }
+                if matches!(method, ConnectionMethod::Direct) {
+                    if let Err(e) = validate::port(port) {
+                        state.app_interface.server_fail(e);
+                        return;
+                    }
+                } else if !has_rendezvous_server() {
+                    state.app_interface.server_fail(
+                        "This build has no cloud server configured. Use a direct connection.",
+                    );
+                    return;
+                }
                 ctx.config.name = username.clone();
-                ctx.config.port = port;
+                if port != 0 {
+                    ctx.config.port = port;
+                }
 
                 Self::handle_start_server(state, ctx, &server_params);
             }
@@ -80,6 +98,20 @@ impl AppHandler {
                 isipv6,
                 hostname,
             } => {
+                if let Err(e) = validate::username(&username).and_then(|_| {
+                    validate::join(
+                        &method,
+                        session_id.as_deref(),
+                        ip,
+                        hostname.as_deref(),
+                        port,
+                        has_rendezvous_server(),
+                    )
+                }) {
+                    state.app_interface.client_fail(e);
+                    return;
+                }
+
                 let connected = Self::connect_to_sim(state, ctx);
 
                 if connected {
@@ -152,25 +184,26 @@ impl AppHandler {
                 config_file_name,
                 sim,
             } => {
-                // Load config
-                info!(
-                    "[DEFINITIONS] {} aircraft config selected for {}.",
-                    config_file_name, sim
-                );
-                if let Some(definition_path) =
-                    DefinitionPathResolver::from_sim_and_config(&sim, &config_file_name)
-                {
-                    info!(
-                        "[DEFINITIONS] Will load definition file {} for {}.",
-                        definition_path.display(),
-                        sim
-                    );
-                    state.definitions_to_load = definition_path.to_string_lossy().to_string();
-                } else {
-                    error!(
-                        "[DEFINITIONS] Could not find definition file for {} config {}!",
-                        sim, config_file_name
-                    );
+                match DefinitionPathResolver::from_sim_and_config(&sim, &config_file_name) {
+                    Some(path) => {
+                        info!("[DEFINITIONS] Selected {}", path.display());
+                        state.definitions_to_load = path.to_string_lossy().to_string();
+                        state.app_interface.definition_loaded(&config_file_name);
+                        ctx.config.last_sim = sim;
+                        ctx.config.last_aircraft = config_file_name;
+                        ctx.config.write();
+                    }
+                    None => {
+                        // Never keep an earlier choice the user can no longer see
+                        state.definitions_to_load.clear();
+                        state.app_interface.definition_loaded("");
+                        if !config_file_name.is_empty() {
+                            error!(
+                                "[DEFINITIONS] No definition file for {} {}",
+                                sim, config_file_name
+                            );
+                        }
+                    }
                 }
             }
             AppMessage::Startup => {
@@ -196,21 +229,32 @@ impl AppHandler {
                     }
                 }
 
+                state.app_interface.send_about(&json!({
+                    "version": ctx.updater.get_version_string(),
+                    "cloud": has_rendezvous_server(),
+                }));
+
+                match serde_json::to_string(&compat::scan(std::path::Path::new("."))) {
+                    Ok(value) => state.app_interface.send_compatibility(&value),
+                    Err(e) => error!("[DEFINITIONS] Could not list aircraft: {}", e),
+                }
+
                 state
                     .app_interface
                     .send_config(&ctx.config.get_json_string());
-                // Update version
-                let app_version = ctx.updater.get_version();
-                if let Ok(newest_version) = ctx.updater.get_latest_version() {
-                    if *newest_version > app_version && newest_version.pre.is_empty() {
-                        state.app_interface.version(&newest_version.to_string());
-                    }
-                    info!(
-                        "[UPDATER] Version {} in use, {} is newest.",
-                        app_version, newest_version
-                    )
-                } else {
-                    info!("[UPDATER] Version {} in use.", app_version)
+                state.app_interface.sim_status(&ctx.sim.info.to_json());
+
+                let last = DefinitionPathResolver::from_sim_and_config(
+                    &ctx.config.last_sim,
+                    &ctx.config.last_aircraft,
+                );
+                if let Some(path) = last {
+                    let path = path.to_string_lossy().to_string();
+                    state.app_interface.set_aircraft(&path);
+                    state
+                        .app_interface
+                        .definition_loaded(&ctx.config.last_aircraft);
+                    state.definitions_to_load = path;
                 }
 
                 Self::handle_ui_startup(state, ctx);
@@ -220,20 +264,32 @@ impl AppHandler {
                     ctx.cli.emulator_enabled(),
                 );
             }
-            AppMessage::RunUpdater => match ctx.updater.run_installer() {
-                Ok(_) => {
-                    // Terminate self
-                    state.installer_spawned = true
-                }
-                Err(e) => {
-                    error!("[UPDATER] Downloading installer failed. Reason: {}", e);
-                    state.app_interface.update_failed();
-                }
-            },
             AppMessage::UpdateConfig { new_config } => {
-                *ctx.config = new_config;
+                // Aircraft choice is owned by this side, not by the settings form
+                let last_sim = std::mem::take(&mut ctx.config.last_sim);
+                let last_aircraft = std::mem::take(&mut ctx.config.last_aircraft);
+                *ctx.config = new_config.sanitized();
+                ctx.config.last_sim = last_sim;
+                ctx.config.last_aircraft = last_aircraft;
                 ctx.config.write();
+                state
+                    .app_interface
+                    .send_config(&ctx.config.get_json_string());
                 info!("[CONFIG] Settings saved.");
+            }
+            AppMessage::RestoreDefaults => {
+                let defaults = Config::default();
+                ctx.config.port = defaults.port;
+                ctx.config.conn_timeout = defaults.conn_timeout;
+                ctx.config.ui_dark_theme = defaults.ui_dark_theme;
+                ctx.config.streamer_mode = defaults.streamer_mode;
+                ctx.config.instructor_mode = defaults.instructor_mode;
+                ctx.config.diagnostic_logging = defaults.diagnostic_logging;
+                ctx.config.ip = defaults.ip;
+                ctx.config.write();
+                state
+                    .app_interface
+                    .send_config(&ctx.config.get_json_string());
             }
             AppMessage::ForceTakeControl => {
                 if let Some(client) = ctx.network.transfer_client.as_ref() {
@@ -312,6 +368,7 @@ impl AppHandler {
 
     fn connect_to_sim(state: &mut AppState, ctx: &mut AppContext<'_>) -> bool {
         ctx.sim.definitions = Definitions::new(); // Clear definitions prevent old definitions being used if sim is restarted
+        ctx.sim.reset_connection();
 
         let connected = if ctx.cli.skip_sim_connect() {
             info!("[SIM] SimConnect connection skipped (cli).");
@@ -323,6 +380,10 @@ impl AppHandler {
         if connected {
             // Display not connected to server message
             info!("[SIM] Connected to SimConnect.");
+            if !ctx.cli.skip_sim_connect() {
+                ctx.sim.watch_aircraft();
+            }
+            state.app_interface.sim_status(&ctx.sim.info.to_json());
         } else {
             // Display trying to connect message
             state
@@ -348,6 +409,13 @@ impl AppHandler {
         }
 
         let skip_sim_connect = ctx.cli.skip_sim_connect();
+
+        if state.definitions_to_load.is_empty() {
+            state
+                .app_interface
+                .server_fail("Choose your aircraft before hosting.");
+            return;
+        }
 
         if !Self::load_definitions(state, ctx) {
             state
@@ -443,6 +511,7 @@ impl AppHandler {
         );
 
         state.app_interface.set_aircraft(&definition_file);
+        state.definitions_to_load = definition_file;
     }
 
     fn handle_ui_startup(state: &mut AppState, ctx: &mut AppContext<'_>) {
