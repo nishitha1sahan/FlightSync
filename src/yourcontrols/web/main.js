@@ -1,742 +1,549 @@
-var connect_button = document.getElementById("connect-button");
-var server_button = document.getElementById("server-button");
-var settings_button = document.getElementById("settings-button");
-var alert = document.getElementById("alert");
-var version_alert_text = document.getElementById("version-alert-text");
-var overloaded_alert = document.getElementById("overloaded-alert");
-var fs2020List = document.getElementById("fs2020-list");
-var fs2024List = document.getElementById("fs2024-list");
+/* ES5 only: the default Windows web view is IE11 */
 
-var nav_bar = document.getElementById("nav");
-var server_client_page = document.getElementById("server-client-page");
-var server_page_button = document.getElementById("server-page");
-var client_page_button = document.getElementById("client-page");
-var connection_list_button = document.getElementById("connection-page");
-var aircraft_list_button = document.getElementById("aircraft-page");
+// IE11 has no `hidden` property, which emulator.js sets
+if (!("hidden" in document.createElement("div"))) {
+    Object.defineProperty(HTMLElement.prototype, "hidden", {
+        get: function () { return this.hasAttribute("hidden"); },
+        set: function (value) {
+            if (value) { this.setAttribute("hidden", ""); } else { this.removeAttribute("hidden"); }
+        }
+    });
+}
 
-var port_input_host = document.getElementById("port-input-host");
-
-var username = document.getElementById("username-input");
-var sessionInput = document.getElementById("session-input");
-var timeout_input = document.getElementById("timeout-input");
-var theme_selector = document.getElementById("theme-select");
-var streamer_mode = document.getElementById("streamer-mode");
-var instructor_mode = document.getElementById("instructor-mode");
-
-var username_div = document.getElementById("username-div");
-var port_div = document.getElementById("port-div");
-var server_div = document.getElementById("server-div");
-
-var rectangle_status = document.getElementById("rectangle-status");
-// Radios
-var session_ip4radio = document.getElementById("session-ip4");
-var server_ip4radio = document.getElementById("server-ip4");
-var session_ip6radio = document.getElementById("session-ip6");
-var server_ip6radio = document.getElementById("server-ip6");
-var cloudMethod = document.getElementById("punchthrough-radio");
-var directMethod = document.getElementById("direct-radio");
-var relayMethod = document.getElementById("relay-radio");
-
-var sessionDiv = document.getElementById("session-div");
-var sessionIpRadios = document.getElementById("session-ip-radios");
-var joinIpDiv = document.getElementById("join-ip-div");
-var joinPortDiv = document.getElementById("join-port-div");
-var joinConnectDirect = document.getElementById("join-connect-direct");
-var joinConnectCloud = document.getElementById("join-connect-cloud");
-var joinIpInput = document.getElementById("join-ip-input");
-var joinPortInput = document.getElementById("join-port-input");
-
-// Network
-var downloadBandwidth = document.getElementById("download-bandwidth");
-var downloadRate = document.getElementById("download-rate");
-var uploadBandwidth = document.getElementById("upload-bandwidth");
-var uploadRate = document.getElementById("upload-rate");
-var networkLoss = document.getElementById("network-loss");
-var ping = document.getElementById("network-ping");
-
-var forceButton = document.getElementById("force-button");
-var observerButton = document.getElementById("observer-button");
-
-var is_connected = false;
-var is_client = false;
-var on_client = true;
-var has_control = false;
-
-var cacheIpInput = "";
-var cacheSessionInput = "";
-var session_code = "";
-
+var state = {
+    phase: "Disconnected", // Disconnected, Connecting, Connected, Synchronizing, Active, Failed
+    role: null,            // "host" or "client" while in a session
+    control: false,
+    inControl: "",
+    observing: false,
+    pilots: {},
+    sessionCode: "",
+    showCode: false,
+    definition: "",
+    sim: { connected: false, simulator: "", aircraft: "" },
+    cloud: false
+};
 var settings = {};
+var compatibility = [];
 
-var mediaQueryList = window.matchMedia("(prefers-color-scheme: dark)");
-
-// Connection List
-var connectionList = new ConnectionList(
-    document.getElementById("connection-list")
-);
-// General functions
-function invoke(data) {
-    window.external.invoke(JSON.stringify(data));
+function byId(id) { return document.getElementById(id); }
+function each(list, f) { Array.prototype.forEach.call(list, f); }
+function setText(id, text) { byId(id).textContent = text; }
+function show(id, visible) { byId(id).hidden = !visible; }
+function invoke(data) { window.external.invoke(JSON.stringify(data)); }
+function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) { node.className = className; }
+    if (text !== undefined) { node.textContent = text; }
+    return node;
 }
 
-function SetStuffVisible(connected) {
-    if (connected) {
-        if (is_client) {
-            $("#host-div").attr("hidden", connected);
-            $("#network-div").appendTo("#top-right-card")
-        } else {
-            $("#join-div").attr("hidden", connected);
-            $("#network-div").appendTo("#top-left-card")
+function showError(text) {
+    setText("error-text", text);
+    show("error", !!text);
+}
+
+function showWarning(text) {
+    setText("warning-text", text);
+    show("warning", !!text);
+}
+
+function inSession() { return state.role !== null; }
+function busy() { return state.phase === "Connecting" || inSession(); }
+
+function showPage(name) {
+    each(document.querySelectorAll("#app section"), function (page) {
+        page.hidden = page.id !== "page-" + name;
+    });
+    each(document.querySelectorAll(".tabs button"), function (tab) {
+        tab.className = tab.getAttribute("data-page") === name ? "current" : "";
+    });
+}
+
+function syncText() {
+    if (state.phase !== "Active") { return inSession() ? "Waiting to start" : "Off"; }
+    return state.observing ? "Receiving only (observer)" : "Active";
+}
+
+function controlText() {
+    if (!inSession()) { return "-"; }
+    if (state.control) { return "You have control"; }
+    return state.inControl ? state.inControl + " has control" : "Another pilot has control";
+}
+
+function renderPilots() {
+    var list = byId("pilots");
+    var names = Object.keys(state.pilots).sort();
+    list.innerHTML = "";
+
+    names.forEach(function (name) {
+        var pilot = state.pilots[name];
+        var item = element("li");
+        var who = element("span", "who", name);
+        if (state.inControl === name && !state.control) { who.appendChild(element("span", "tag", "In control")); }
+        if (pilot.observer) { who.appendChild(element("span", "tag", "Observer")); }
+        item.appendChild(who);
+
+        if (state.control && !pilot.observer) {
+            var give = element("button", "", "Give Control");
+            give.type = "button";
+            give.onclick = function () {
+                give.disabled = true;
+                invoke({ type: "transferControl", target: name });
+            };
+            item.appendChild(give);
         }
-    } else {
-        $("#join-div").attr("hidden", false);
-        $("#host-div").attr("hidden", false);
-    }
 
-    $("#settings-div").attr("hidden", connected);
-    $("#settings-connected-message").attr("hidden", !connected);
-    $("#network-div").attr("hidden", !connected);
-}
-
-function ResetForm() {
-    connect_button.updatetext("success", "Connect");
-    server_button.updatetext("primary", "Start Server");
-}
-
-function FormButtonsDisabled(disabled) {
-    connect_button.disabled = disabled;
-    server_button.disabled = disabled;
-    settings_button.disabled = disabled;
-}
-
-function OnConnected() {
-    connect_button.updatetext("danger", "Disconnect");
-    server_button.updatetext("danger", "Stop Server");
-    observerButton.hidden = false;
-
-    FormButtonsDisabled(false);
-    is_connected = true;
-
-    port_input_host.disabled = true;
-    sessionInput.disabled = true;
-    session_ip4radio.disabled = true;
-    server_ip4radio.disabled = true;
-    session_ip6radio.disabled = true;
-    server_ip6radio.disabled = true;
-    cloudMethod.disabled = true;
-    relayMethod.disabled = true;
-    directMethod.disabled = true;
-
-    joinConnectCloud.disabled = true;
-    joinConnectDirect.disabled = true;
-    joinIpInput.disabled = true;
-    joinPortInput.disabled = true;
-
-    if (streamer_mode.checked) {
-        joinIpInput.value = joinIpInput.value.split(/\d/).join("X");
-        cacheSessionInput.value = sessionInput.value.replace(".", "X");
-        $("#external-ipv4").text("Show IPv4");
-        $("#external-ipv6").text("Show IPv6");
-        $("#session-id").text("Show Session Code")
-    }
-
-
-
-    SetStuffVisible(true);
-
-    if (typeof EmulatorSetConnectionState === "function") {
-        EmulatorSetConnectionState(true, is_client);
-    }
-}
-
-function OnDisconnect(text) {
-    alert.updatetext("danger", text);
-    is_connected = false;
-    is_client = false;
-    FormButtonsDisabled(false);
-    port_input_host.disabled = false;
-
-    session_ip4radio.disabled = false;
-    sessionInput.disabled = false;
-    server_ip4radio.disabled = false;
-    session_ip6radio.disabled = false;
-    server_ip6radio.disabled = false;
-    relayMethod.disabled = false;
-    cloudMethod.disabled = false;
-    directMethod.disabled = false;
-
-    joinConnectCloud.disabled = false;
-    joinConnectDirect.disabled = false;
-    joinIpInput.disabled = false;
-    joinPortInput.disabled = false;
-
-    connectionList.clear();
-
-    joinIpInput.value = cacheIpInput;
-    sessionInput.value = cacheSessionInput;
-    forceButton.hidden = true;
-
-    observerButton.hidden = true;
-
-    $("#session-id").hide()
-    $("#external-ipv4").show();
-    $("#external-ipv6").show();
-    session_code = ""
-
-    ResetForm();
-    SetStuffVisible(false);
-
-    if (typeof EmulatorSetConnectionState === "function") {
-        EmulatorSetConnectionState(false, false);
-    }
-}
-
-function SetSessionCode(code) {
-    session_code = code
-    if (code == "") {
-        $("#external-ipv4").show();
-        $("#external-ipv6").show();
-        $("#session-id").hide()
-    } else {
-        $("#session-id").show().text("Session Code: " + code);
-        $("#external-ipv4").hide();
-        $("#external-ipv6").hide();
-    }
-}
-
-function ServerClientPageChange(isClient) {
-    server_client_page.hidden = false;
-    on_client = isClient;
-    connect_button.disabled = !isClient;
-    server_button.disabled = isClient;
-}
-
-function Validate(e, isValid) {
-    e.classList.add(isValid ? "is-valid" : "is-invalid");
-    e.classList.remove(isValid ? "is-invalid" : "is-valid");
-    return isValid;
-}
-
-function ValidateInt(e) {
-    return Validate(e, e.value.match(/\d+/gi));
-}
-
-function ValidateName(e) {
-    return Validate(e, e.value.trim() != "");
-}
-
-function ValidateIp(e) {
-    return Validate(
-        e,
-        e.value.match(
-            /^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])$/gi
-        ) ||
-        e.value.match(
-            /(([0-9a-fA-F]{1,4}:){7,7}[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,7}:|([0-9a-fA-F]{1,4}:){1,6}:[0-9a-fA-F]{1,4}|([0-9a-fA-F]{1,4}:){1,5}(:[0-9a-fA-F]{1,4}){1,2}|([0-9a-fA-F]{1,4}:){1,4}(:[0-9a-fA-F]{1,4}){1,3}|([0-9a-fA-F]{1,4}:){1,3}(:[0-9a-fA-F]{1,4}){1,4}|([0-9a-fA-F]{1,4}:){1,2}(:[0-9a-fA-F]{1,4}){1,5}|[0-9a-fA-F]{1,4}:((:[0-9a-fA-F]{1,4}){1,6})|:((:[0-9a-fA-F]{1,4}){1,7}|:)|fe80:(:[0-9a-fA-F]{0,4}){0,4}%[0-9a-zA-Z]{1,}|::(ffff(:0{1,4}){0,1}:){0,1}((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])|([0-9a-fA-F]{1,4}:){1,4}:((25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9])\.){3,3}(25[0-5]|(2[0-4]|1{0,1}[0-9]){0,1}[0-9]))/gi
-        )
-    );
-}
-
-function ValidateHostname(e) {
-    return Validate(
-        e,
-        e.value.match(
-            /^(([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9\-]*[a-zA-Z0-9])\.)*([A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9\-]*[A-Za-z0-9])$/gi
-        )
-    );
-}
-
-function LoadSettings(newSettings) {
-    joinPortInput.value = newSettings.port;
-    port_input_host.value = newSettings.port;
-
-    joinIpInput.value = newSettings.ip;
-    streamer_mode.checked = newSettings.streamer_mode;
-    instructor_mode.checked = newSettings.instructor_mode;
-
-    username.value = newSettings.name;
-    timeout_input.value = newSettings.conn_timeout;
-    theme_selector.checked = newSettings.ui_dark_theme;
-
-    setTheme(newSettings.ui_dark_theme);
-
-    settings = newSettings;
-}
-
-function UpdateMetrics(metrics) {
-    downloadBandwidth.textContent =
-        "↓ " + metrics.receiveBandwidth.toFixed(2) + "KB/s";
-    downloadRate.textContent = Math.floor(metrics.receivePackets) + " Packets/s";
-    uploadBandwidth.textContent =
-        "↑ " + metrics.sentBandwidth.toFixed(2) + " KB/s";
-    uploadRate.textContent = Math.floor(metrics.sentPackets) + " Packets/s";
-    networkLoss.textContent =
-        (metrics.packetLoss * 100).toFixed(2) + "% Packet loss";
-    ping.textContent = metrics.ping.toFixed(0) + "ms";
-}
-
-// Handle server messages
-function MessageReceived(data) {
-    switch (data["type"]) {
-        case "attempt":
-            alert.updatetext("warning", "Attempting connection...");
-            break;
-        case "connected":
-            is_client = true;
-            alert.updatetext("success", "Connected to server.");
-            connect_button.updatetext("danger", "Disconnect");
-            $("#not_server_running").append(forceButton);
-            OnConnected();
-            break;
-        case "server_fail":
-            OnDisconnect("Server failed to start. Reason: " + data["data"]);
-            break;
-        case "client_fail":
-            OnDisconnect("Client disconnected. Reason: " + data["data"]);
-            break;
-        case "server":
-            is_client = false;
-            alert.updatetext("success", "Server started!");
-            $("#not_user_client").append(forceButton);
-            OnConnected();
-            break;
-        case "host":
-            is_client = false;
-            forceButton.hidden = false;
-            $("#not_server_running").append(forceButton);
-            alert.updatetext("success", "You are now hosting!");
-            break;
-        case "error":
-            alert.updatetext("danger", data["data"]);
-            FormButtonsDisabled(false);
-            ResetForm();
-            break;
-        case "control":
-            has_control = true;
-            connectionList.update();
-            connectionList.hideStatusText();
-            rectangle_status.style.backgroundColor = "cyan";
-            forceButton.hidden = true;
-            break;
-        case "lostcontrol":
-            has_control = false;
-            connectionList.update();
-            rectangle_status.style.backgroundColor = "red";
-            forceButton.hidden = false;
-            break;
-        case "overloaded":
-            overloaded_alert.hidden = false;
-            break;
-        case "stable":
-            overloaded_alert.hidden = true;
-            break;
-        case "newconnection":
-            connectionList.add(data["data"]);
-            setTheme(settings.ui_dark_theme);
-            break;
-        case "lostconnection":
-            connectionList.remove(data["data"]);
-            break;
-        // Observing
-        case "observing":
-            rectangle_status.style.backgroundColor = "grey";
-            forceButton.hidden = true;
-            observerButton.hidden = true;
-            break;
-        case "stop_observing":
-            rectangle_status.style.backgroundColor = "red";
-            forceButton.hidden = false;
-            observerButton.hidden = false;
-            break;
-        // Other client
-        case "set_observing":
-            connectionList.setObserver(data["data"], true, !is_client);
-            break;
-        case "set_not_observing":
-            connectionList.setObserver(data["data"], false);
-            break;
-        // Other client
-        case "set_incontrol":
-            connectionList.setInControl(data["data"]);
-            break;
-        // Add possible aircraft
-        case "add_fs2020_aircraft":
-            fs2020List.addAircraft(data["data"]);
-            break;
-        case "add_fs2024_aircraft":
-            fs2024List.addAircraft(data["data"]);
-            break;
-        case "version":
-            $("#updateModal").modal();
-            version_alert_text.innerHTML = "New version is available" + data["data"];
-            break;
-        case "update_failed":
-            updateFailed();
-            break;
-        case "config_msg":
-            LoadSettings(JSON.parse(data["data"]));
-            break;
-        case "metrics":
-            UpdateMetrics(JSON.parse(data["data"]));
-            break;
-        case "session":
-            SetSessionCode(data["data"])
-            break;
-        case "set_aircraft":
-            SetAircraftUI(data["data"])
-            break;
-    }
-
-    if (typeof EmulatorMessageReceived === "function") {
-        EmulatorMessageReceived(data);
-    }
-}
-
-// Init
-window.addEventListener("load", function () {
-    invoke({
-        type: "startup",
-    });
-});
-
-function setTheme(isDarkTheme) {
-    if (isDarkTheme) {
-        var elements = document.getElementsByClassName("themed");
-        for (var i = 0; i < elements.length; i++) {
-            elements[i].classList.add("bg-dark");
-            elements[i].classList.add("text-white");
-            elements[i].classList.remove("bg-white");
-            elements[i].classList.remove("text-black");
+        if (state.role === "host") {
+            var observe = element("button", "", pilot.observer ? "Allow Flying" : "Make Observer");
+            observe.type = "button";
+            observe.onclick = function () {
+                pilot.observer = !pilot.observer;
+                invoke({ type: "setObserver", target: name, is_observer: pilot.observer });
+                render();
+            };
+            item.appendChild(observe);
         }
-    } else {
-        var elements = document.getElementsByClassName("themed");
-        for (var i = 0; i < elements.length; i++) {
-            elements[i].classList.remove("bg-dark");
-            elements[i].classList.remove("text-white");
-            elements[i].classList.add("bg-white");
-            elements[i].classList.add("text-black");
-        }
+
+        list.appendChild(item);
+    });
+
+    setText("pilot-count", String(names.length));
+    show("no-pilots", names.length === 0);
+}
+
+function render() {
+    var badge = byId("phase");
+    badge.textContent = state.phase;
+    badge.className = "badge" + (state.phase === "Active" ? " good" :
+        state.phase === "Failed" ? " bad" :
+        state.phase === "Disconnected" ? "" : " busy");
+
+    var simText = state.sim.connected ? (state.sim.simulator || "Connected") : "Not connected";
+    var aircraft = state.sim.aircraft || "Unknown";
+    var role = state.role === "host" ? "Host" : state.role === "client" ? "Pilot (joined)" : "None";
+
+    setText("s-sim", simText);
+    setText("s-aircraft", aircraft);
+    setText("s-role", role);
+    setText("s-control", controlText());
+
+    show("idle", !inSession());
+    show("session", inSession());
+    show("cancel-connect", state.phase === "Connecting");
+    setText("d-status", state.phase);
+    setText("d-role", role);
+    setText("d-sim", simText);
+    setText("d-aircraft", aircraft);
+    setText("d-definition", state.definition || "None");
+    setText("d-sync", syncText());
+    setText("d-control", controlText());
+
+    var hasCode = state.role === "host" && state.sessionCode !== "";
+    var masked = settings.streamer_mode && !state.showCode;
+    show("d-code-label", hasCode);
+    show("d-code", hasCode);
+    show("show-code", hasCode && settings.streamer_mode);
+    show("copy-code", hasCode);
+    setText("d-code", masked ? "Hidden" : state.sessionCode);
+    setText("show-code", state.showCode ? "Hide" : "Show");
+    byId("join-address").type = settings.streamer_mode && inSession() ? "password" : "text";
+
+    byId("take-control").disabled = state.control || state.observing || state.phase !== "Active";
+    show("observe", state.role === "client");
+    byId("observe").disabled = state.observing || state.phase !== "Active";
+
+    byId("host-submit").disabled = busy();
+    byId("join-submit").disabled = busy();
+    byId("settings-save").disabled = busy();
+    byId("settings-defaults").disabled = busy();
+    byId("aircraft-select").disabled = busy();
+    show("settings-locked", busy());
+
+    renderPilots();
+
+    if (typeof EmulatorSetConnectionState === "function" && render.wasInSession !== inSession()) {
+        render.wasInSession = inSession();
+        EmulatorSetConnectionState(inSession(), state.role === "client");
     }
 }
 
-function UpdateAircraft(filename, sim) {
-    invoke({
-        type: "loadAircraft",
-        config_file_name: filename,
-        sim: sim,
-    });
+function endSession(phase) {
+    state.phase = phase;
+    state.role = null;
+    state.control = false;
+    state.inControl = "";
+    state.observing = false;
+    state.pilots = {};
+    state.sessionCode = "";
+    state.showCode = false;
+    showWarning("");
+    setText("d-ping", "-");
+    setText("d-loss", "-");
+    setText("d-rate", "-");
 }
 
-function SetAircraftUI(filename) {
-    let baseName = filename.split(/(\\|\/)/g).pop();
+/* Forms */
 
-    if (filename.indexOf("FS2020") !== -1) {
-        fs2020List.value = baseName;
-    } else if (filename.indexOf("FS2024") !== -1) {
-        fs2024List.value = baseName;
-    }
+function parsePort(text) {
+    if (!/^\s*\d{1,5}\s*$/.test(text)) { return null; }
+    var port = parseInt(text, 10);
+    return port >= 1 && port <= 65535 ? port : null;
 }
 
+function validName(text) {
+    var name = text.trim();
+    return name.length >= 1 && name.length <= 64;
+}
 
-// Buttons functions
+function isIpv4(text) {
+    var parts = text.split(".");
+    return parts.length === 4 && parts.every(function (p) { return /^\d{1,3}$/.test(p) && +p <= 255; });
+}
 
-connect_button.updatetext = function (typeString, text) {
-    connect_button.className = connect_button.className.replace(
-        /btn-\w+/gi,
-        "btn-" + typeString
-    );
-    connect_button.innerHTML = text;
-};
+// Rust does the exact IPv6 parsing and rejects what does not parse
+function isIpv6(text) { return text.indexOf(":") !== -1 && /^[0-9a-fA-F:.]+$/.test(text); }
 
-server_button.updatetext = function (typeString, text) {
-    server_button.className = server_button.className.replace(
-        /btn-\w+/gi,
-        "btn-" + typeString
-    );
-    server_button.innerHTML = text;
-};
+function isHostname(text) {
+    return /^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$/.test(text) &&
+        !/^[\d.]+$/.test(text);
+}
 
-alert.updatetext = function (typeString, text) {
-    alert.className = alert.className.replace(
-        /alert-\w+/gi,
-        "alert-" + typeString
-    );
-    // Only change text, do not get rid of rectangle
-    alert.childNodes[0].nodeValue = text;
-};
+function hostRequest() {
+    var name = byId("host-name").value.trim();
+    var method = byId("host-method").value;
+    var port = parsePort(byId("host-port").value);
 
-cloudMethod.addEventListener("change", function () {
-    port_div.hidden = true;
-});
+    if (!validName(name)) { return { error: "Enter a pilot name of 1 to 64 characters." }; }
+    if (!byId("aircraft-select").value) { return { error: "Choose your aircraft before hosting." }; }
+    if (method === "direct" && port === null) { return { error: "Enter a port number from 1 to 65535." }; }
 
-directMethod.addEventListener("change", function () {
-    port_div.hidden = false;
-});
-
-relayMethod.addEventListener("change", function () {
-    port_div.hidden = true;
-});
-
-joinConnectCloud.addEventListener("change", function () {
-    sessionDiv.hidden = false;
-    joinPortDiv.hidden = true;
-    joinIpDiv.hidden = true;
-});
-
-joinConnectDirect.addEventListener("change", function () {
-    sessionDiv.hidden = true;
-    joinPortDiv.hidden = false;
-    joinIpDiv.hidden = false;
-});
-
-joinPortInput.addEventListener("change", function () {
-    port_input_host.value = joinPortInput.value;
-});
-
-port_input_host.addEventListener("change", function () {
-    joinPortInput.value = port_input_host.value;
-});
-
-forceButton.addEventListener("click", function () {
-    invoke({
-        type: "forceTakeControl",
-    });
-    forceButton.hidden = true;
-});
-
-observerButton.addEventListener("click", function () {
-    invoke({
-        type: "goObserver",
-    });
-    observerButton.hidden = true;
-});
-
-fs2020List.addEventListener("change", function () {
-    UpdateAircraft(this.value, "FS2020");
-    fs2024List.value = "";
-});
-
-fs2024List.addEventListener("change", function () {
-    UpdateAircraft(this.value, "FS2024");
-    fs2020List.value = "";
-});
-
-timeout_input.addEventListener('input', function () {
-    if (parseInt(this.value) > 10) {
-        this.value = 10;
-    }
-    if (parseInt(this.value) < 1) {
-        this.value = 1;
-    }
-});
-
-$("input[type=radio][name=connectionRadios]").change(function () {
-    $("#host-ip-radios").attr("hidden", $("#direct-radio").prop("checked"))
-})
-
-$("#settings-form").submit(function (e) {
-    e.preventDefault();
-
-    var newSettings = {};
-
-    newSettings.name = username.value;
-    newSettings.conn_timeout = ValidateInt(timeout_input)
-        ? parseInt(timeout_input.value)
-        : null;
-    newSettings.ui_dark_theme = theme_selector.checked;
-    newSettings.streamer_mode = streamer_mode.checked;
-    newSettings.instructor_mode = instructor_mode.checked;
-
-    for (key in newSettings) {
-        if (newSettings[key] === null) {
-            return;
-        }
-        settings[key] = newSettings[key];
-    }
-
-    LoadSettings(settings);
-    invoke({
-        type: "updateConfig",
-        new_config: settings,
-    });
-});
-
-$("#server-button").click(function (e) {
-    e.preventDefault()
-
-    if (is_connected) {
-        invoke({
-            type: "disconnect",
-        });
-        return;
-    }
-
-    // Get radio button
-    const method = cloudMethod.checked
-        ? cloudMethod.value
-        : relayMethod.checked
-            ? relayMethod.value
-            : directMethod.checked
-                ? directMethod.value
-                : "";
-    const port_ok = method == "cloudServer" ? true : ValidateInt(port_input_host);
-
-    if (!port_ok || !ValidateName(username)) {
-        return;
-    }
-
-    FormButtonsDisabled(true);
-
-    if (fs2020List.value !== "") {
-        UpdateAircraft(fs2020List.value, "FS2020");
-    } else if (fs2024List.value !== "") {
-        UpdateAircraft(fs2024List.value, "FS2024");
-    }
-    invoke({
+    return { data: {
         type: "startServer",
-        port: parseInt(port_input_host.value) || 0,
-        is_ipv6: server_ip6radio.checked,
-        // use_upnp: use_upnp.checked,
-        use_upnp: true,
-        username: username.value,
+        username: name,
         method: method,
-    });
-});
+        port: port || 0,
+        is_ipv6: byId("host-ipv").value === "6",
+        use_upnp: true
+    } };
+}
 
-$("#connect-button").click(function (e) {
-    e.preventDefault()
-
-    if (is_connected) {
-        invoke({
-            type: "disconnect",
-        });
-        return;
-    }
-
-    var validname = ValidateName(username);
-
-    if (!validname) {
-        return;
-    }
-
-    var method = joinConnectCloud.checked
-        ? joinConnectCloud.value
-        : joinConnectDirect.checked
-            ? joinConnectDirect.value
-            : "";
-
-    cacheIpInput = joinIpInput.value.trim();
-    cacheSessionInput = sessionInput.value.toUpperCase().trim();
-
+function joinRequest() {
+    var name = byId("join-name").value.trim();
+    var method = byId("join-method").value;
     var data = {
         type: "connect",
-        session_id: cacheSessionInput,
-        username: username.value.trim(),
+        username: name,
         method: method,
-        isipv6: session_ip6radio.checked,
+        isipv6: byId("join-ipv").value === "6",
+        session_id: null,
+        ip: null,
+        hostname: null,
+        port: null
     };
 
-    if (joinConnectDirect.checked) {
-        if (ValidateIp(joinIpInput)) {
-            data["ip"] = cacheIpInput;
-        } else if (ValidateHostname(sessionInput)) {
-            data["hostname"] = cacheIpInput;
+    if (!validName(name)) { return { error: "Enter a pilot name of 1 to 64 characters." }; }
+
+    if (method === "direct") {
+        var address = byId("join-address").value.trim();
+        if (isIpv4(address) || isIpv6(address)) {
+            data.ip = address;
+        } else if (isHostname(address)) {
+            data.hostname = address;
         } else {
-            return;
+            return { error: "Enter the host's IP address or hostname." };
         }
-
-        if (!ValidateInt(joinPortInput)) {
-            return;
-        }
-
-        data["session_id"] = null; // Joining directly should never include a session_id
-        data["port"] = parseInt(joinPortInput.value);
+        data.port = parsePort(byId("join-port").value);
+        if (data.port === null) { return { error: "Enter a port number from 1 to 65535." }; }
+    } else {
+        data.session_id = byId("join-code").value.trim().toUpperCase();
+        if (!data.session_id) { return { error: "Enter the session code." }; }
     }
 
-    FormButtonsDisabled(true);
-    invoke(data);
-});
+    return { data: data };
+}
 
-function update() {
-    invoke({
-        type: "runUpdater",
+function submit(request) {
+    if (busy()) { return; }
+    if (request.error) { showError(request.error); return; }
+    showError("");
+    state.phase = "Connecting";
+    showPage("dashboard");
+    render();
+    invoke(request.data);
+}
+
+function settingsRequest() {
+    var name = byId("set-name").value.trim();
+    var port = parsePort(byId("set-port").value);
+    var timeout = byId("set-timeout").value.trim();
+
+    if (name && !validName(name)) { return { error: "The pilot name is too long." }; }
+    if (port === null) { return { error: "Enter a port number from 1 to 65535." }; }
+    if (!/^\d{1,2}$/.test(timeout) || +timeout < 1 || +timeout > 30) {
+        return { error: "The timeout must be from 1 to 30 seconds." };
+    }
+
+    return { data: {
+        name: name,
+        port: port,
+        conn_timeout: +timeout,
+        ip: settings.ip || "",
+        ui_dark_theme: byId("set-dark").checked,
+        streamer_mode: byId("set-streamer").checked,
+        instructor_mode: byId("set-instructor").checked,
+        diagnostic_logging: byId("set-diagnostic").checked
+    } };
+}
+
+function loadSettings(next) {
+    settings = next;
+    byId("set-name").value = next.name;
+    byId("host-name").value = next.name;
+    byId("join-name").value = next.name;
+    byId("set-port").value = next.port;
+    byId("host-port").value = next.port;
+    byId("join-port").value = next.port;
+    byId("set-timeout").value = next.conn_timeout;
+    byId("join-address").value = next.ip;
+    byId("set-dark").checked = next.ui_dark_theme;
+    byId("set-streamer").checked = next.streamer_mode;
+    byId("set-instructor").checked = next.instructor_mode;
+    byId("set-diagnostic").checked = next.diagnostic_logging;
+    document.body.className = next.ui_dark_theme ? "" : "light";
+}
+
+function methodChanged() {
+    show("host-port-row", byId("host-method").value === "direct");
+    show("join-code-row", byId("join-method").value === "cloudServer");
+    show("join-address-row", byId("join-method").value === "direct");
+}
+
+// Cloud methods only work when the program was built with a rendezvous server
+function setCloud(available) {
+    state.cloud = available;
+    each(document.querySelectorAll("#host-method option, #join-method option"), function (option) {
+        if (option.value !== "direct" && !available) { option.parentNode.removeChild(option); }
     });
-    version_alert_button.classList.add("btn-primary");
-    version_alert_button.classList.remove("btn-danger");
-    version_alert_button.innerHTML = "Downloading....";
-    version_alert_button.disabled = true;
+    if (available) {
+        byId("host-method").value = "cloudServer";
+        byId("join-method").value = "cloudServer";
+    }
+    methodChanged();
 }
 
-function updateFailed() {
-    version_alert_button.classList.remove("btn-primary");
-    version_alert_button.classList.add("btn-danger");
-    version_alert_button.innerHTML = "Failed. Retry?";
-    version_alert_button.disabled = false;
+/* Aircraft */
+
+function addAircraft(sim, file) {
+    var option = element("option", "", sim.replace("FS", "MSFS ") + ": " + file.replace(".yaml", ""));
+    option.value = sim + "/" + file;
+    byId("aircraft-select").appendChild(option);
 }
 
-version_alert_button.onclick = update;
+function selectAircraft(path) {
+    var match = /(FS20\d\d)[\\\/]aircraft[\\\/](.+)$/.exec(path) || /(FS20\d\d)[\\\/](.+)$/.exec(path);
+    if (match) { byId("aircraft-select").value = match[1] + "/" + match[2]; }
+}
 
-fs2020List.addAircraft = function (aircraftName) {
-    const newButton = document.createElement("option");
-    newButton.className = "list-group-item list-group-item-action aircraft-list-entry themed";
-    newButton.innerHTML = aircraftName.replace(".yaml", "");
-    newButton.value = aircraftName;
+function renderCompatibility() {
+    var search = byId("compat-search").value.toLowerCase();
+    var filter = byId("compat-filter").value;
+    var list = byId("compat-list");
+    var count = 0;
+    list.innerHTML = "";
 
-    fs2020List.appendChild(newButton);
-};
-fs2024List.addAircraft = function (aircraftName) {
-    const newButton = document.createElement("option");
-    newButton.className = "list-group-item list-group-item-action aircraft-list-entry themed";
-    newButton.innerHTML = aircraftName.replace(".yaml", "");
-    newButton.value = aircraftName;
+    compatibility.forEach(function (aircraft) {
+        if (aircraft.name.toLowerCase().indexOf(search) === -1) { return; }
+        if (filter && !aircraft[filter]) { return; }
+        count += 1;
 
-    fs2024List.appendChild(newButton);
-};
-
-$(function () {
-    $('[data-toggle="tooltip"]').tooltip();
-
-    $.ajax({
-        url: "https://api.ipify.org",
-        async: true,
-    })
-        .done(function (ip) {
-            $("#external-ipv4").click(function () {
-                if ($("#external-ipv4").text() == "Show IPv4") {
-                    $("#external-ipv4").text("IPv4: " + ip);
-                } else {
-                    $("#external-ipv4").text("Show IPv4");
-                }
-            });
-            $("#external-ipv4").text("IPv4: " + ip);
-        })
-        .fail(function () {
-            $("#external-ipv4").hide();
+        var row = element("div", "row");
+        row.appendChild(element("span", "title", aircraft.name));
+        [["fs2020", "MSFS 2020"], ["fs2024", "MSFS 2024"]].forEach(function (sim) {
+            var profile = aircraft[sim[0]];
+            if (!profile) { return; }
+            var broken = profile.missing.length > 0;
+            row.appendChild(element("div", "detail", sim[1] + ": " +
+                (broken ? "Partially supported (missing files: " + profile.missing.join(", ") + ")" : "Definition available") +
+                ", untested" +
+                (profile.listed_version ? ". Listed by original project for " + profile.listed_version : "")));
+            row.appendChild(element("div", "detail", "Shared modules: " +
+                (profile.modules.length ? profile.modules.join(", ") : "none, own entries only")));
         });
+        list.appendChild(row);
+    });
 
-    $.ajax({
-        url: "https://api6.ipify.org",
-        async: true,
-    })
-        .done(function (ip) {
-            $("#external-ipv6").click(function () {
-                if ($("#external-ipv6").text() == "Show IPv6") {
-                    $("#external-ipv6").text("IPv6: " + ip);
-                } else {
-                    $("#external-ipv6").text("Show IPv6");
-                }
-            })
-            $("#external-ipv6").text("IPv6: " + ip);
-        })
-        .fail(function () {
-            $("#external-ipv6").hide();
-        });
+    setText("compat-count", count + " of " + compatibility.length + " aircraft");
+}
 
-    $("#session-id").click(function () {
-        if ($("#session-id").text() == "Show Session Code") {
-            $("#session-id").text("Session Code: " + session_code);
-        } else {
-            $("#session-id").text("Show Session Code");
-        }
-    })
+function copyText(text) {
+    if (window.clipboardData) {
+        window.clipboardData.setData("Text", text);
+        return;
+    }
+    var area = element("textarea", "", text);
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand("copy");
+    document.body.removeChild(area);
+}
+
+/* Messages from the application */
+
+function pilot(name) {
+    if (!state.pilots[name]) { state.pilots[name] = { observer: false }; }
+    return state.pilots[name];
+}
+
+var handlers = {
+    attempt: function () { state.phase = "Connecting"; },
+    connected: function () {
+        state.role = "client";
+        state.phase = "Synchronizing";
+    },
+    server: function () {
+        state.role = "host";
+        state.phase = "Active";
+    },
+    // Cloud Host: the server told us we are the host
+    host: function () { state.role = "host"; },
+    active: function () {
+        if (inSession()) { state.phase = "Active"; }
+    },
+    server_fail: function (reason) {
+        endSession("Failed");
+        showError("Could not host: " + reason);
+    },
+    client_fail: function (reason) {
+        var wanted = reason === "Stopped.";
+        endSession(wanted ? "Disconnected" : "Failed");
+        showError(wanted ? "" : "Session ended: " + reason);
+    },
+    error: function (text) {
+        if (!inSession()) { state.phase = "Failed"; }
+        showError(text);
+    },
+    warning: showWarning,
+    control: function () {
+        state.control = true;
+        state.inControl = "";
+    },
+    lostcontrol: function () { state.control = false; },
+    set_incontrol: function (name) {
+        state.control = false;
+        state.inControl = name;
+    },
+    newconnection: pilot,
+    lostconnection: function (name) {
+        delete state.pilots[name];
+        if (state.inControl === name) { state.inControl = ""; }
+    },
+    set_observing: function (name) { pilot(name).observer = true; },
+    set_not_observing: function (name) { pilot(name).observer = false; },
+    observing: function () { state.observing = true; },
+    stop_observing: function () { state.observing = false; },
+    session: function (code) { state.sessionCode = code; },
+    sim_status: function (json) { state.sim = JSON.parse(json); },
+    definition: function (name) { state.definition = name.replace(".yaml", ""); },
+    about: function (json) {
+        var about = JSON.parse(json);
+        setText("version", "v" + about.version);
+        setText("about-version", about.version);
+        setCloud(about.cloud);
+    },
+    add_fs2020_aircraft: function (file) { addAircraft("FS2020", file); },
+    add_fs2024_aircraft: function (file) { addAircraft("FS2024", file); },
+    set_aircraft: selectAircraft,
+    compatibility: function (json) {
+        compatibility = JSON.parse(json);
+        renderCompatibility();
+    },
+    config_msg: function (json) { loadSettings(JSON.parse(json)); },
+    metrics: function (json) {
+        var m = JSON.parse(json);
+        setText("d-ping", m.ping.toFixed(0) + " ms");
+        setText("d-loss", (m.packetLoss * 100).toFixed(1) + "%");
+        setText("d-rate", m.receiveBandwidth.toFixed(1) + " / " + m.sentBandwidth.toFixed(1) + " KB/s");
+    }
+};
+
+function MessageReceived(message) {
+    var handler = handlers[message.type];
+    if (handler) {
+        handler(message.data);
+        // Metrics arrive often and only change their own fields
+        if (message.type !== "metrics" && message.type.indexOf("add_") !== 0) { render(); }
+    }
+    if (typeof EmulatorMessageReceived === "function") { EmulatorMessageReceived(message); }
+}
+
+/* Events */
+
+each(document.querySelectorAll(".tabs button"), function (tab) {
+    tab.onclick = function () { showPage(tab.getAttribute("data-page")); };
+});
+byId("go-host").onclick = function () { showPage("host"); };
+byId("go-join").onclick = function () { showPage("join"); };
+byId("join-cancel").onclick = byId("host-cancel").onclick = function () { showPage("dashboard"); };
+byId("error-close").onclick = function () { showError(""); };
+byId("warning-close").onclick = function () { showWarning(""); };
+byId("host-method").onchange = byId("join-method").onchange = methodChanged;
+
+byId("host-form").onsubmit = function (e) {
+    e.preventDefault();
+    submit(hostRequest());
+};
+byId("join-form").onsubmit = function (e) {
+    e.preventDefault();
+    submit(joinRequest());
+};
+byId("settings-form").onsubmit = function (e) {
+    e.preventDefault();
+    var request = settingsRequest();
+    if (request.error) { showError(request.error); return; }
+    showError("");
+    setText("settings-saved", "Saved.");
+    invoke({ type: "updateConfig", new_config: request.data });
+};
+byId("settings-defaults").onclick = function () {
+    showError("");
+    setText("settings-saved", "Defaults restored.");
+    invoke({ type: "restoreDefaults" });
+};
+
+byId("aircraft-select").onchange = function () {
+    var parts = this.value.split("/");
+    invoke({ type: "loadAircraft", sim: parts[0] || "", config_file_name: parts[1] || "" });
+};
+byId("disconnect").onclick = byId("cancel-connect").onclick = function () {
+    invoke({ type: "disconnect" });
+};
+byId("take-control").onclick = function () {
+    this.disabled = true;
+    invoke({ type: "forceTakeControl" });
+};
+byId("observe").onclick = function () {
+    this.disabled = true;
+    invoke({ type: "goObserver" });
+};
+byId("show-code").onclick = function () {
+    state.showCode = !state.showCode;
+    render();
+};
+byId("copy-code").onclick = function () { copyText(state.sessionCode); };
+byId("public-ip").onclick = function () {
+    var request = new XMLHttpRequest();
+    request.onload = function () { setText("public-ip-value", request.responseText.slice(0, 64)); };
+    request.onerror = function () { setText("public-ip-value", "Could not look it up."); };
+    request.open("GET", "https://api" + (byId("host-ipv").value === "6" ? "6" : "") + ".ipify.org");
+    request.send();
+};
+byId("compat-search").oninput = byId("compat-search").onkeyup = renderCompatibility;
+byId("compat-filter").onchange = renderCompatibility;
+
+window.addEventListener("load", function () {
+    showPage("dashboard");
+    methodChanged();
+    render();
+    invoke({ type: "startup" });
 });
