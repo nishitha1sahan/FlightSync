@@ -1,47 +1,45 @@
 name: Build
-on: [workflow_dispatch]
+on:
+  workflow_dispatch:
+  pull_request:
+permissions:
+  contents: read
 jobs:
-  release:
-    environment: Production
-    runs-on: windows-latest
+  interface:
+    runs-on: ubuntu-latest
     steps:
-      - name: Cache LLVM and Clang
-        id: cache-llvm
-        uses: actions/cache@v2
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
-          path: |
-            C:/Program Files/LLVM
-            ./llvm
-          key: llvm-11
-      - name: Install LLVM and Clang
-        uses: KyleMayes/install-llvm-action@v1
+          python-version: "3.12"
+      - run: pip install playwright && playwright install --with-deps chromium
+      - run: python scripts/gui_test.py
+
+  windows:
+    runs-on: windows-latest
+    env:
+      SERVER_HOSTNAME: ${{ vars.SERVER_HOSTNAME }}
+      SERVER_PORT: ${{ vars.SERVER_PORT || '0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: KyleMayes/install-llvm-action@v2
         with:
           version: "11.0"
-          cached: ${{ steps.cache-llvm.outputs.cache-hit }}
-      - name: "Install Python"
-        uses: actions/setup-python@v4
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: '3.10' 
-      - name: "Install Rust"
-        uses: actions-rs/toolchain@v1
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Write build configuration
+        shell: bash
+        # Without a rendezvous server the cloud connection methods are hidden
+        run: |
+          printf 'SERVER_HOSTNAME=%s\nSERVER_PORT=%s\n' "$SERVER_HOSTNAME" "$SERVER_PORT" > .env
+          echo "$GITHUB_WORKSPACE" >> "$GITHUB_PATH"
+      - run: cargo fmt -p yourcontrols --check
+      - run: cargo test -p yourcontrols -p yourcontrols-net -p yourcontrols-server
+      - run: cargo build --release -p yourcontrols
+      - run: python scripts/package.py
+      - uses: actions/upload-artifact@v4
         with:
-          toolchain: stable
-      - name: "Cache cargo crates"
-        uses: Swatinem/rust-cache@v2
-      - name: "Checkout repo"
-        uses: actions/checkout@v3
-      - name: "Build executable"
-        uses: actions-rs/cargo@v1
-        env:
-          SERVER_HOSTNAME: ${{ secrets.SERVER_HOSTNAME }}
-          SERVER_PORT: ${{ secrets.SERVER_PORT }}
-        with:
-          command: build
-          args: --release --all-features
-      - name: Zip files
-        run: python scripts/build.py
-      - name: Upload
-        uses: actions/upload-artifact@v3.1.1
-        with:
-          name: YourControls
-          path: "scripts/out/YourControls.zip"
+          name: FlightSync-windows-x64
+          path: dist/*.zip

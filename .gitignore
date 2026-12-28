@@ -14,4 +14,4 @@ scripts/*
 
 libclang.dll
 node_modules
-config.json
+config.jsondist/

@@ -6,7 +6,7 @@ repository = "https://github.com/Sequal32/yourcontrols"
 edition = "2018"
 
 [[bin]]
-name = "YourControls"
+name = "FlightSync"
 path = "src/main.rs"
 
 [dependencies]
