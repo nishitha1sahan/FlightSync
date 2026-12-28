@@ -1,5 +1,31 @@
 # YourControls Changelog
 
+## FlightSync 0.1.0-alpha (not released, not tested in a simulator)
+
+Based on YourControls 2.8.12. Everyone in a session needs this build.
+
+New
+- New dashboard, Host, Join, Settings, Aircraft Compatibility and About screens.
+- Shows simulator, aircraft folder, role, control owner and session state.
+- Settings: restore defaults, detailed logging. The last aircraft choice is remembered.
+- Portable zip.
+
+Fixed
+- Bool and integer variables were written to the simulator at the wrong size.
+- Flipping a switch straight back is no longer lost.
+- Buffer overflows from long text in received data.
+- The panel connection was open to the whole local network.
+- Three LatinVFR profiles synchronized nothing.
+- Assorted crashes on bad input and definitions.
+- Host and join: see `docs/NETWORKING.md`.
+
+Removed
+- The updater, which would have installed the original YourControls over FlightSync.
+- Sound and archive libraries that were no longer used.
+
+Known limitations: `docs/FINAL_INTEGRATION_REPORT.md`.
+
+
 ## Version 2.8.12
 
 - Added separate dropdown box for FS2024 specific aircraft.

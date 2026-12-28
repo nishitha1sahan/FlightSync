@@ -1,3 +1,18 @@
+# FlightSync
+
+A modified version of [YourControls](https://github.com/Sequal32/yourcontrols) by Sequal32 and contributors, for shared cockpit flying. GPL-3.0.
+
+**Alpha. Not yet tested in a simulator.**
+
+- [Installation](docs/INSTALLATION.md)
+- [User guide](docs/USER_GUIDE.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.md)
+- [Building](docs/BUILDING.md)
+
+The original YourControls readme follows. Its download links give you the original program, not FlightSync.
+
+---
+
 ![https://github.com/Sequal32/yourcontrol](/assets/logo.png)
 [![Donate](https://img.shields.io/static/v1?label=enjoying%20the%20mod?%20&style=for-the-badge&message=DONATE&logo=paypal&labelColor=orange&color=darkorange)](https://www.paypal.com/paypalme/ctam1207)
 [![Release](https://img.shields.io/github/v/tag/Sequal32/yourcontrol?label=release&style=for-the-badge)](https://github.com/sequal32/yourcontrolsinstaller/releases/latest/download/installer.zip) [![Downloads](https://img.shields.io/github/downloads/Sequal32/yourcontrolsinstaller/total?style=for-the-badge)](https://github.com/sequal32/yourcontrolsinstaller/releases/latest/download/installer.zip) [![Discord](https://img.shields.io/discord/764805300229636107?color=blue&label=discord&logo=discord&logoColor=white&style=for-the-badge)](https://discord.gg/p7Bzcv3Yjd)
