@@ -135,7 +135,9 @@ function render() {
     setText("d-role", role);
     setText("d-sim", simText);
     setText("d-aircraft", aircraft);
-    setText("d-definition", state.definition || "None");
+    // A host uses its own choice. A joiner gets the definition from the host.
+    var chosen = byId("aircraft-select").value.split("/").pop().replace(".yaml", "");
+    setText("d-definition", (state.role === "client" ? state.definition : chosen) || "None");
     setText("d-sync", syncText());
     setText("d-control", controlText());
 

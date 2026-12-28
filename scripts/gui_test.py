@@ -143,7 +143,10 @@ def test_session_and_control(browser):
 def test_host_session_and_errors(browser):
     gui = Gui(browser)
     gui.send("config_msg", json.dumps(dict(CONFIG, streamer_mode=True)))
+    gui.send("definition", "Received from host")
+    gui.page.evaluate("document.getElementById('aircraft-select').value = 'FS2020/Asobo C172.yaml'")
     gui.send("server")
+    assert gui.text("#d-definition") == "Asobo C172"
     gui.send("control")
     gui.send("session", "ABCD")
     gui.send("newconnection", "FO")
