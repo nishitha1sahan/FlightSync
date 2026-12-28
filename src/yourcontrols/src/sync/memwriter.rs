@@ -19,7 +19,9 @@ impl MemWriter {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for x in bytes.iter() {
+        // Never write past the buffer, whatever the caller was given
+        let room = self.layout.size() - self.position();
+        for x in bytes.iter().take(room) {
             unsafe {
                 self.working_pointer.write(*x);
                 self.working_pointer = self.working_pointer.offset(1);
@@ -55,9 +57,14 @@ impl MemWriter {
         self.write(val.as_bytes());
     }
 
+    fn position(&self) -> usize {
+        self.working_pointer as usize - self.start_pointer as usize
+    }
+
     pub fn pad(&mut self, count: isize) {
+        let target = (self.position() as isize + count).clamp(0, self.layout.size() as isize);
         unsafe {
-            self.working_pointer = self.working_pointer.offset(count);
+            self.working_pointer = self.start_pointer.offset(target);
         }
     }
 
@@ -75,5 +82,22 @@ impl MemWriter {
 impl Drop for MemWriter {
     fn drop(&mut self) {
         self.deallocate();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_and_padding_stop_at_the_end_of_the_buffer() {
+        let mut writer = MemWriter::new(8, 4).unwrap();
+        writer.write_str("123456");
+        writer.write_str("abcdef");
+        writer.pad(100);
+        writer.write_i32(7);
+        assert_eq!(writer.position(), 8);
+        let data = unsafe { std::slice::from_raw_parts(writer.get_data_location(), 8) };
+        assert_eq!(data, b"123456ab");
     }
 }

@@ -81,6 +81,9 @@ const SEND_INTERPOLATE: u32 = 5;
 
 // The SEND area is 128 bytes, and the calculator string starts at byte 8
 const MAX_SEND_STRING: usize = 120;
+// Each definition and interpolation entry has 64 bytes for its calculator string
+const MAX_DEFINITION_STRING: usize = 64;
+const MAX_INTERPOLATE_MAPPINGS: usize = 100;
 
 // Names and values can come from other participants, so the length is checked before writing
 fn fits_send_area(string: &str) -> bool {
@@ -139,6 +142,14 @@ impl GaugeCommunicator {
     }
 
     pub fn add_definition_raw(&mut self, calculator: String, name: String) {
+        // Definitions can come from the host, so they may not fit the gauge's slot
+        if calculator.len() > MAX_DEFINITION_STRING {
+            log::warn!(
+                "[GAUGE] Skipped a variable whose name is too long: {}",
+                name
+            );
+            return;
+        }
         self.datums.push(DatumData {
             friendly_name: name,
             calculator,
@@ -185,6 +196,13 @@ impl GaugeCommunicator {
             Some(unit) => format!(r#"(>{}, {})"#, calculator_var_name.trim(), unit.trim()),
             None => format!(r#"(>{})"#, calculator_var_name.trim()),
         };
+
+        let full = self.interpolate_datums.len() >= MAX_INTERPOLATE_MAPPINGS
+            && !self.interpolate_datums.contains_key(&index_var_name);
+        if full || exec_string.len() > MAX_DEFINITION_STRING {
+            log::warn!("[GAUGE] Skipped interpolation for {}", index_var_name);
+            return;
+        }
 
         self.interpolate_datums.insert(
             index_var_name,
@@ -362,5 +380,23 @@ mod tests {
         assert!(!fits_send_area(&"a".repeat(MAX_SEND_STRING + 1)));
         // A large number prints as hundreds of digits
         assert!(!fits_send_area(&format!("{} (>L:X)", 1e300)));
+    }
+
+    #[test]
+    fn definitions_that_do_not_fit_are_skipped() {
+        let mut gauge = GaugeCommunicator::new();
+        gauge.add_definition(format!("L:{}", "A".repeat(100)), None);
+        gauge.add_definition("L:OK".to_string(), None);
+        assert_eq!(gauge.get_number_defined(), 1);
+
+        for i in 0..150 {
+            gauge.add_interpolate_mapping(
+                "A:X",
+                format!("var{}", i),
+                None,
+                InterpolationType::Default,
+            );
+        }
+        assert_eq!(gauge.interpolate_datums.len(), MAX_INTERPOLATE_MAPPINGS);
     }
 }

@@ -99,5 +99,6 @@ impl ClientManager {
     pub fn reset(&mut self) {
         self.clients.clear();
         self.current_control = None;
+        self.next_control = None;
     }
 }

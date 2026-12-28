@@ -63,7 +63,7 @@ impl JSCommunicator {
             return Ok(());
         }
 
-        let listener = TcpListener::bind("0.0.0.0:7780".parse::<SocketAddr>().unwrap())?;
+        let listener = TcpListener::bind("127.0.0.1:7780".parse::<SocketAddr>().unwrap())?;
         listener.set_nonblocking(true).ok();
 
         self.listener = Some(listener);
